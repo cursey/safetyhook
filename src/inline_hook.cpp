@@ -1,7 +1,11 @@
 #include <algorithm>
 #include <cassert>
 #include <iterator>
+#include <map>
+#include <mutex>
 #include <optional>
+#include <utility>
+#include <vector>
 
 #if __has_include("Zydis/Zydis.h")
 #include "Zydis/Zydis.h"
@@ -116,6 +120,165 @@ constexpr auto make_jmp_e9(uint8_t* src, uint8_t* dst) {
     return {};
 }
 
+// A jump whose destination can be changed in place.
+#if SAFETYHOOK_ARCH_X86_64
+constexpr size_t redirect_size = sizeof(JmpFF) + sizeof(uint64_t);
+
+static void write_redirect(uint8_t* src, uint8_t* dst) {
+    store(src, make_jmp_ff(src, dst, src + sizeof(JmpFF)));
+}
+#elif SAFETYHOOK_ARCH_X86_32
+constexpr size_t redirect_size = sizeof(JmpE9);
+
+static void write_redirect(uint8_t* src, uint8_t* dst) {
+    store(src, make_jmp_e9(src, dst));
+}
+#endif
+
+// E9 trampolines end with one: the patch jumps to it, and it jumps to the destination.
+static_assert(sizeof(TrampolineEpilogueE9) == sizeof(JmpE9) + redirect_size);
+
+static void redirect(uint8_t* src, uint8_t* dst) {
+    trap_threads(src, src, redirect_size, [src, dst] { write_redirect(src, dst); });
+}
+
+// All hooks on a target share one patch and one relocation of the code it displaced. The patch leads to the topmost
+// enabled hook, and each hook stacked on top of the first gets a trampoline that is just a redirect to the next enabled
+// hook below it (or the relocated code). Enabling, disabling or removing a hook re-points redirects, patching the
+// target when its first hook is enabled and restoring it when its last one is disabled.
+namespace {
+struct StackedHook {
+    uint8_t* trampoline{}; // What the hook's original() calls.
+    uint8_t* destination{};
+    uint8_t* next{}; // Where the trampoline leads, if it's a redirect.
+    bool enabled{};
+};
+
+// The instructions a patch at a target displaces, copied into a trampoline that runs them and jumps back.
+struct Relocation {
+    Allocation trampoline{};
+    uint8_t* entry{}; // The redirect the patch goes through: the end of the trampoline for E9, the patch itself for FF.
+    std::vector<uint8_t> original_bytes{};
+};
+
+struct Site {
+    std::shared_ptr<Allocator> allocator{};
+    uint8_t* trampoline{}; // The relocated code, at the bottom of every chain.
+    uint8_t* entry{};
+    std::vector<uint8_t> original_bytes{};
+    Allocation owned_trampoline{};    // Holds the relocated code once no hook's trampoline is it.
+    uint8_t* patched_to{};            // Null while the target is unpatched.
+    std::vector<StackedHook> hooks{}; // Bottom to top.
+};
+
+// Leaked intentionally so they outlive the destructors of any static/global hooks (avoids teardown-order UB).
+std::mutex& site_mutex() {
+    static auto* mutex = new std::mutex{};
+    return *mutex;
+}
+
+std::map<uint8_t*, Site>& sites() {
+    static auto* registry = new std::map<uint8_t*, Site>{};
+    return *registry;
+}
+} // namespace
+
+static std::expected<Relocation, InlineHook::Error> relocate(
+    const std::shared_ptr<Allocator>& allocator, uint8_t* target);
+
+// Points the patch at `destination`, applying it if needed, or restores the original bytes if `destination` is null.
+static void aim_patch(uint8_t* target, Site& site, uint8_t* destination) {
+    if (destination == site.patched_to) {
+        return;
+    }
+
+    const auto size = site.original_bytes.size();
+
+    if (destination == nullptr) {
+        trap_threads(site.trampoline, target, size,
+            [&site, target] { std::copy(site.original_bytes.begin(), site.original_bytes.end(), target); });
+    } else if (site.patched_to != nullptr) {
+        redirect(site.entry, destination);
+    } else if (site.entry != target) {
+        // E9: the patch jumps to the redirect at the end of the trampoline.
+        write_redirect(site.entry, destination);
+        trap_threads(target, site.trampoline, size, [&site, target, size] {
+            std::fill_n(target, size, static_cast<uint8_t>(0x90));
+            store(target, make_jmp_e9(target, site.entry));
+        });
+    } else {
+        // FF: the patch is the redirect.
+        trap_threads(target, site.trampoline, size, [target, size, destination] {
+            std::fill_n(target, size, static_cast<uint8_t>(0x90));
+            write_redirect(target, destination);
+        });
+    }
+
+    site.patched_to = destination;
+}
+
+// Points each stacked trampoline at the next enabled hook below it and the patch at the topmost one. Fails, changing
+// nothing, if the target's code has to be relocated again and can't be.
+static std::expected<void, InlineHook::Error> relink(uint8_t* target, Site& site) {
+    Allocation replaced_trampoline{}; // Freed once nothing leads to it.
+
+    // While no hook is enabled the target holds its own code, which may have changed since it was relocated. If the
+    // first hook's trampoline held the old relocation, it becomes a redirect like the others.
+    if (site.patched_to == nullptr && !std::equal(site.original_bytes.begin(), site.original_bytes.end(), target)) {
+        auto relocation = relocate(site.allocator, target);
+
+        if (!relocation) {
+            return std::unexpected{relocation.error()};
+        }
+
+        site.trampoline = relocation->trampoline.data();
+        site.entry = relocation->entry;
+        site.original_bytes = std::move(relocation->original_bytes);
+        replaced_trampoline = std::exchange(site.owned_trampoline, std::move(relocation->trampoline));
+    }
+
+    auto* next = site.trampoline;
+
+    for (auto& hook : site.hooks) {
+        if (hook.trampoline != site.trampoline && hook.next != next) {
+            redirect(hook.trampoline, next);
+            hook.next = next;
+        }
+
+        if (hook.enabled) {
+            next = hook.destination;
+        }
+    }
+
+    aim_patch(target, site, next != site.trampoline ? next : nullptr);
+
+    return {};
+}
+
+static std::expected<void, InlineHook::Error> set_enabled(uint8_t* target, uint8_t* trampoline, bool enabled) {
+    std::scoped_lock lock{site_mutex()};
+
+    const auto site = sites().find(target);
+
+    if (site == sites().end()) {
+        return {};
+    }
+
+    auto& hooks = site->second.hooks;
+    const auto stacked = std::find_if(
+        hooks.begin(), hooks.end(), [trampoline](const auto& hook) { return hook.trampoline == trampoline; });
+
+    stacked->enabled = enabled;
+
+    auto result = relink(target, site->second);
+
+    if (!result) {
+        stacked->enabled = !enabled;
+    }
+
+    return result;
+}
+
 static bool decode(ZydisDecodedInstruction* ix, uint8_t* ip) {
     ZydisDecoder decoder{};
     ZyanStatus status;
@@ -136,7 +299,7 @@ static bool decode(ZydisDecodedInstruction* ix, uint8_t* ip) {
 // The size of an instruction once it's copied into the trampoline, where short branches and x86 calls get longer.
 static size_t relocated_length(const ZydisDecodedInstruction& ix) {
 #if SAFETYHOOK_ARCH_X86_32
-    // `push imm32; jmp rel32`. See `e9_hook`.
+    // `push imm32; jmp rel32`. See `relocate_e9`.
     if (ix.meta.category == ZYDIS_CATEGORY_CALL && (ix.attributes & ZYDIS_ATTRIB_IS_RELATIVE) != 0) {
         return sizeof(PushImm32) + sizeof(JmpE9);
     }
@@ -156,7 +319,7 @@ static size_t relocated_length(const ZydisDecodedInstruction& ix) {
         return sizeof(Jcc0F8x);
     }
 
-    // `LOOP`/`LOOPE`/`LOOPNE`/`JCXZ`/`JECXZ`/`JRCXZ` keep their rel8 and go through a `jmp rel32`. See `e9_hook`.
+    // `LOOP`/`LOOPE`/`LOOPNE`/`JCXZ`/`JECXZ`/`JRCXZ` keep their rel8 and go through a `jmp rel32`. See `relocate_e9`.
     return ix.length + sizeof(JmpEB) + sizeof(JmpE9);
 }
 
@@ -196,16 +359,12 @@ InlineHook& InlineHook::operator=(InlineHook&& other) noexcept {
         m_target = other.m_target;
         m_destination = other.m_destination;
         m_trampoline = std::move(other.m_trampoline);
-        m_trampoline_size = other.m_trampoline_size;
         m_original_bytes = std::move(other.m_original_bytes);
         m_enabled = other.m_enabled;
-        m_type = other.m_type;
 
         other.m_target = nullptr;
         other.m_destination = nullptr;
-        other.m_trampoline_size = 0;
         other.m_enabled = false;
-        other.m_type = Type::Unset;
     }
 
     return *this;
@@ -224,42 +383,71 @@ std::expected<void, InlineHook::Error> InlineHook::setup(
     m_target = target;
     m_destination = destination;
 
-    if (auto e9_result = e9_hook(allocator); !e9_result) {
-#if SAFETYHOOK_ARCH_X86_64
-        if (auto ff_result = ff_hook(allocator); !ff_result) {
-            return ff_result;
+    std::scoped_lock lock{site_mutex()};
+    auto [it, created] = sites().try_emplace(m_target);
+    auto& site = it->second;
+
+    if (created) {
+        // The first hook on a target relocates the code its patch displaces and uses that as its trampoline.
+        auto relocation = relocate(allocator, m_target);
+
+        if (!relocation) {
+            sites().erase(it);
+            return std::unexpected{relocation.error()};
         }
-#elif SAFETYHOOK_ARCH_X86_32
-        return e9_result;
-#endif
+
+        m_trampoline = std::move(relocation->trampoline);
+        site.allocator = allocator;
+        site.trampoline = m_trampoline.data();
+        site.entry = relocation->entry;
+        site.original_bytes = std::move(relocation->original_bytes);
+    } else {
+        // Hooks stacked on top get a trampoline that redirects to whatever is enabled below them.
+        auto trampoline_allocation = allocator->allocate(redirect_size);
+
+        if (!trampoline_allocation) {
+            return std::unexpected{Error::bad_allocation(trampoline_allocation.error())};
+        }
+
+        m_trampoline = std::move(*trampoline_allocation);
     }
+
+    site.hooks.push_back({m_trampoline.data(), m_destination, nullptr, false});
+
+    if (auto result = relink(m_target, site); !result) {
+        return result;
+    }
+
+    m_original_bytes = site.original_bytes;
 
     return {};
 }
 
-std::expected<void, InlineHook::Error> InlineHook::e9_hook(const std::shared_ptr<Allocator>& allocator) {
-    m_original_bytes.clear();
-    m_trampoline_size = 0;
+static std::expected<Relocation, InlineHook::Error> relocate_e9(
+    const std::shared_ptr<Allocator>& allocator, uint8_t* target) {
+    Relocation relocation{};
+    auto& original_bytes = relocation.original_bytes;
+    size_t trampoline_size = 0;
 
-    std::vector<uint8_t*> desired_addresses{m_target};
+    std::vector<uint8_t*> desired_addresses{target};
     std::vector<std::pair<uint8_t*, size_t>> relocated_offsets{}; // Original instruction -> offset in the trampoline.
     ZydisDecodedInstruction ix{};
 
-    for (auto ip = m_target; ip < m_target + sizeof(JmpE9); ip += ix.length) {
+    for (auto ip = target; ip < target + sizeof(JmpE9); ip += ix.length) {
         if (!decode(&ix, ip)) {
-            return std::unexpected{Error::failed_to_decode_instruction(ip)};
+            return std::unexpected{InlineHook::Error::failed_to_decode_instruction(ip)};
         }
 
-        relocated_offsets.emplace_back(ip, m_trampoline_size);
-        m_trampoline_size += relocated_length(ix);
-        m_original_bytes.insert(m_original_bytes.end(), ip, ip + ix.length);
+        relocated_offsets.emplace_back(ip, trampoline_size);
+        trampoline_size += relocated_length(ix);
+        original_bytes.insert(original_bytes.end(), ip, ip + ix.length);
 
         const auto is_relative = (ix.attributes & ZYDIS_ATTRIB_IS_RELATIVE) != 0;
 
         // `66` truncates a short branch's target to 16 bits (in 32-bit mode, and on AMD in 64-bit mode). Widening or
         // moving the branch would lose that.
         if (ix.meta.branch_type == ZYDIS_BRANCH_TYPE_SHORT && (ix.attributes & ZYDIS_ATTRIB_HAS_OPERANDSIZE) != 0) {
-            return std::unexpected{Error::unsupported_instruction_in_trampoline(ip)};
+            return std::unexpected{InlineHook::Error::unsupported_instruction_in_trampoline(ip)};
         }
 
 #if SAFETYHOOK_ARCH_X86_64
@@ -268,7 +456,7 @@ std::expected<void, InlineHook::Error> InlineHook::e9_hook(const std::shared_ptr
         // the code after it to read, so refuse it. `call [rip + x]` has no immediate and is fine.
         if (ix.mnemonic == ZYDIS_MNEMONIC_CALL && (ix.attributes & ZYDIS_ATTRIB_IS_RELATIVE) != 0 &&
             ix.raw.imm[0].size == 32 && ix.raw.imm[0].value.s == 0) {
-            return std::unexpected{Error::unsupported_instruction_in_trampoline(ip)};
+            return std::unexpected{InlineHook::Error::unsupported_instruction_in_trampoline(ip)};
         }
 #endif
 
@@ -282,27 +470,27 @@ std::expected<void, InlineHook::Error> InlineHook::e9_hook(const std::shared_ptr
                 const auto target_address = ip + ix.length + static_cast<int32_t>(ix.raw.imm[0].value.s);
                 desired_addresses.emplace_back(target_address);
             } else {
-                return std::unexpected{Error::unsupported_instruction_in_trampoline(ip)};
+                return std::unexpected{InlineHook::Error::unsupported_instruction_in_trampoline(ip)};
             }
         }
     }
 
-    m_trampoline_size += sizeof(TrampolineEpilogueE9);
+    trampoline_size += sizeof(TrampolineEpilogueE9);
 
-    auto trampoline_allocation = allocator->allocate_near(desired_addresses, m_trampoline_size);
+    auto trampoline_allocation = allocator->allocate_near(desired_addresses, trampoline_size);
 
     if (!trampoline_allocation) {
-        return std::unexpected{Error::bad_allocation(trampoline_allocation.error())};
+        return std::unexpected{InlineHook::Error::bad_allocation(trampoline_allocation.error())};
     }
 
-    m_trampoline = std::move(*trampoline_allocation);
+    relocation.trampoline = std::move(*trampoline_allocation);
+    auto* trampoline = relocation.trampoline.data();
 
-    auto* tramp_ip = m_trampoline.data();
+    auto* tramp_ip = trampoline;
 
-    for (auto ip = m_target; ip < m_target + m_original_bytes.size(); ip += ix.length) {
+    for (auto ip = target; ip < target + original_bytes.size(); ip += ix.length) {
         if (!decode(&ix, ip)) {
-            m_trampoline.free();
-            return std::unexpected{Error::failed_to_decode_instruction(ip)};
+            return std::unexpected{InlineHook::Error::failed_to_decode_instruction(ip)};
         }
 
         const auto is_relative = (ix.attributes & ZYDIS_ATTRIB_IS_RELATIVE) != 0;
@@ -317,17 +505,16 @@ std::expected<void, InlineHook::Error> InlineHook::e9_hook(const std::shared_ptr
             auto target_address = ip + ix.length + ix.raw.imm[0].value.s;
 
             // A branch to an instruction we copied has to go to the copy.
-            if (target_address >= m_target && target_address < m_target + m_original_bytes.size()) {
+            if (target_address >= target && target_address < target + original_bytes.size()) {
                 auto relocated = std::find_if(relocated_offsets.begin(), relocated_offsets.end(),
                     [target_address](const auto& offset) { return offset.first == target_address; });
 
                 // The target is in the middle of an instruction.
                 if (relocated == relocated_offsets.end()) {
-                    m_trampoline.free();
-                    return std::unexpected{Error::unsupported_instruction_in_trampoline(ip)};
+                    return std::unexpected{InlineHook::Error::unsupported_instruction_in_trampoline(ip)};
                 }
 
-                target_address = m_trampoline.data() + relocated->second;
+                target_address = trampoline + relocated->second;
             }
 
 #if SAFETYHOOK_ARCH_X86_32
@@ -388,89 +575,92 @@ std::expected<void, InlineHook::Error> InlineHook::e9_hook(const std::shared_ptr
 
     // The first pass sized the trampoline with `relocated_length`, so the code written here has to end exactly where
     // the epilogue starts.
-    assert(tramp_ip == m_trampoline.data() + m_trampoline_size - sizeof(TrampolineEpilogueE9));
+    assert(tramp_ip == trampoline + trampoline_size - sizeof(TrampolineEpilogueE9));
 
-    auto trampoline_epilogue = reinterpret_cast<TrampolineEpilogueE9*>(
-        m_trampoline.address() + m_trampoline_size - sizeof(TrampolineEpilogueE9));
+    auto trampoline_epilogue =
+        reinterpret_cast<TrampolineEpilogueE9*>(trampoline + trampoline_size - sizeof(TrampolineEpilogueE9));
 
     // jmp from trampoline to original.
     auto src = reinterpret_cast<uint8_t*>(&trampoline_epilogue->jmp_to_original);
-    auto dst = m_target + m_original_bytes.size();
+    auto dst = target + original_bytes.size();
 
     if (auto result = emit_jmp_e9(src, dst); !result) {
         return std::unexpected{result.error()};
     }
 
-    // jmp from trampoline to destination.
-    src = reinterpret_cast<uint8_t*>(&trampoline_epilogue->jmp_to_destination);
-    dst = m_destination;
+    // The patch leads through the redirect at the end of the trampoline to the destination.
+    relocation.entry = reinterpret_cast<uint8_t*>(&trampoline_epilogue->jmp_to_destination);
 
-#if SAFETYHOOK_ARCH_X86_64
-    auto data = reinterpret_cast<uint8_t*>(&trampoline_epilogue->destination_address);
-
-    if (auto result = emit_jmp_ff(src, dst, data); !result) {
-        return std::unexpected{result.error()};
-    }
-#elif SAFETYHOOK_ARCH_X86_32
-    if (auto result = emit_jmp_e9(src, dst); !result) {
-        return std::unexpected{result.error()};
-    }
-#endif
-
-    m_type = Type::E9;
-
-    return {};
+    return relocation;
 }
 
 #if SAFETYHOOK_ARCH_X86_64
-std::expected<void, InlineHook::Error> InlineHook::ff_hook(const std::shared_ptr<Allocator>& allocator) {
-    m_original_bytes.clear();
-    m_trampoline_size = sizeof(TrampolineEpilogueFF);
+static std::expected<Relocation, InlineHook::Error> relocate_ff(
+    const std::shared_ptr<Allocator>& allocator, uint8_t* target) {
+    Relocation relocation{};
+    auto& original_bytes = relocation.original_bytes;
+    auto trampoline_size = sizeof(TrampolineEpilogueFF);
     ZydisDecodedInstruction ix{};
 
-    for (auto ip = m_target; ip < m_target + sizeof(JmpFF) + sizeof(uintptr_t); ip += ix.length) {
+    for (auto ip = target; ip < target + sizeof(JmpFF) + sizeof(uintptr_t); ip += ix.length) {
         if (!decode(&ix, ip)) {
-            return std::unexpected{Error::failed_to_decode_instruction(ip)};
+            return std::unexpected{InlineHook::Error::failed_to_decode_instruction(ip)};
         }
 
         // We can't support any instruction that is IP relative here because
-        // ff_hook should only be called if e9_hook failed indicating that
+        // relocate_ff should only be called if relocate_e9 failed indicating that
         // we're likely outside the +- 2GB range.
         if (ix.attributes & ZYDIS_ATTRIB_IS_RELATIVE) {
-            return std::unexpected{Error::ip_relative_instruction_out_of_range(ip)};
+            return std::unexpected{InlineHook::Error::ip_relative_instruction_out_of_range(ip)};
         }
 
-        m_original_bytes.insert(m_original_bytes.end(), ip, ip + ix.length);
-        m_trampoline_size += ix.length;
+        original_bytes.insert(original_bytes.end(), ip, ip + ix.length);
+        trampoline_size += ix.length;
     }
 
-    auto trampoline_allocation = allocator->allocate(m_trampoline_size);
+    auto trampoline_allocation = allocator->allocate(trampoline_size);
 
     if (!trampoline_allocation) {
-        return std::unexpected{Error::bad_allocation(trampoline_allocation.error())};
+        return std::unexpected{InlineHook::Error::bad_allocation(trampoline_allocation.error())};
     }
 
-    m_trampoline = std::move(*trampoline_allocation);
+    relocation.trampoline = std::move(*trampoline_allocation);
+    auto* trampoline = relocation.trampoline.data();
 
-    std::copy(m_original_bytes.begin(), m_original_bytes.end(), m_trampoline.data());
+    std::copy(original_bytes.begin(), original_bytes.end(), trampoline);
 
     const auto trampoline_epilogue =
-        reinterpret_cast<TrampolineEpilogueFF*>(m_trampoline.data() + m_trampoline_size - sizeof(TrampolineEpilogueFF));
+        reinterpret_cast<TrampolineEpilogueFF*>(trampoline + trampoline_size - sizeof(TrampolineEpilogueFF));
 
     // jmp from trampoline to original.
     auto src = reinterpret_cast<uint8_t*>(&trampoline_epilogue->jmp_to_original);
-    auto dst = m_target + m_original_bytes.size();
+    auto dst = target + original_bytes.size();
     auto data = reinterpret_cast<uint8_t*>(&trampoline_epilogue->original_address);
 
     if (auto result = emit_jmp_ff(src, dst, data); !result) {
         return std::unexpected{result.error()};
     }
 
-    m_type = Type::FF;
+    // The patch holds the jump to the destination itself.
+    relocation.entry = target;
 
-    return {};
+    return relocation;
 }
 #endif
+
+// Relocates the instructions a patch at `target` displaces into a trampoline that runs them and jumps back.
+static std::expected<Relocation, InlineHook::Error> relocate(
+    const std::shared_ptr<Allocator>& allocator, uint8_t* target) {
+#if SAFETYHOOK_ARCH_X86_64
+    if (auto relocation = relocate_e9(allocator, target)) {
+        return relocation;
+    }
+
+    return relocate_ff(allocator, target);
+#elif SAFETYHOOK_ARCH_X86_32
+    return relocate_e9(allocator, target);
+#endif
+}
 
 std::expected<void, InlineHook::Error> InlineHook::enable() {
     std::scoped_lock lock{m_mutex};
@@ -479,33 +669,8 @@ std::expected<void, InlineHook::Error> InlineHook::enable() {
         return {};
     }
 
-    std::optional<Error> error;
-
-    // jmp from original to trampoline.
-    trap_threads(m_target, m_trampoline.data(), m_original_bytes.size(), [this, &error] {
-        if (m_type == Type::E9) {
-            auto trampoline_epilogue = reinterpret_cast<TrampolineEpilogueE9*>(
-                m_trampoline.address() + m_trampoline_size - sizeof(TrampolineEpilogueE9));
-
-            if (auto result = emit_jmp_e9(m_target,
-                    reinterpret_cast<uint8_t*>(&trampoline_epilogue->jmp_to_destination), m_original_bytes.size());
-                !result) {
-                error = result.error();
-            }
-        }
-
-#if SAFETYHOOK_ARCH_X86_64
-        if (m_type == Type::FF) {
-            if (auto result = emit_jmp_ff(m_target, m_destination, m_target + sizeof(JmpFF), m_original_bytes.size());
-                !result) {
-                error = result.error();
-            }
-        }
-#endif
-    });
-
-    if (error) {
-        return std::unexpected{*error};
+    if (auto result = set_enabled(m_target, m_trampoline.data(), true); !result) {
+        return result;
     }
 
     m_enabled = true;
@@ -520,8 +685,9 @@ std::expected<void, InlineHook::Error> InlineHook::disable() {
         return {};
     }
 
-    trap_threads(m_trampoline.data(), m_target, m_original_bytes.size(),
-        [this] { std::copy(m_original_bytes.begin(), m_original_bytes.end(), m_target); });
+    if (auto result = set_enabled(m_target, m_trampoline.data(), false); !result) {
+        return result;
+    }
 
     m_enabled = false;
 
@@ -535,6 +701,21 @@ void InlineHook::destroy() {
 
     if (!m_trampoline) {
         return;
+    }
+
+    std::scoped_lock sites_lock{site_mutex()};
+
+    if (auto site = sites().find(m_target); site != sites().end()) {
+        auto& hooks = site->second.hooks;
+
+        std::erase_if(hooks, [this](const auto& hook) { return hook.trampoline == m_trampoline.data(); });
+
+        if (hooks.empty()) {
+            sites().erase(site);
+        } else if (m_trampoline.data() == site->second.trampoline) {
+            // The hooks stacked above still run the original code through it.
+            site->second.owned_trampoline = std::move(m_trampoline);
+        }
     }
 
     m_trampoline.free();
