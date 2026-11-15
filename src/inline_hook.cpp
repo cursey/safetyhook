@@ -202,8 +202,9 @@ static void aim_patch(uint8_t* target, Site& site, uint8_t* destination) {
     } else if (site.patched_to != nullptr) {
         redirect(site.entry, destination);
     } else if (site.entry != target) {
-        // E9: the patch jumps to the redirect at the end of the trampoline.
-        write_redirect(site.entry, destination);
+        // E9: the patch jumps to the redirect at the end of the trampoline, which a thread that took the previous patch
+        // may still be about to run.
+        redirect(site.entry, destination);
         trap_threads(target, site.trampoline, size, [&site, target, size] {
             std::fill_n(target, size, static_cast<uint8_t>(0x90));
             store(target, make_jmp_e9(target, site.entry));
