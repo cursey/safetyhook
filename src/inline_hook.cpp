@@ -195,7 +195,9 @@ static void aim_patch(uint8_t* target, Site& site, uint8_t* destination) {
     const auto size = site.original_bytes.size();
 
     if (destination == nullptr) {
-        trap_threads(site.trampoline, target, size,
+        // Threads in the relocated code finish there. A trap sending them back to the target would outlast this and
+        // fire whenever the trampoline's page is trapped again, running the hooks a second time once they're enabled.
+        trap_threads(target, target, size,
             [&site, target] { std::copy(site.original_bytes.begin(), site.original_bytes.end(), target); });
     } else if (site.patched_to != nullptr) {
         redirect(site.entry, destination);

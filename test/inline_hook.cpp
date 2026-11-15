@@ -1,3 +1,4 @@
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <string>
@@ -270,6 +271,70 @@ TEST(InlineHook, HooksFollowTargetCodeChangedWhileDisabled) {
     old_hook.reset();
     EXPECT_EQ(fn(), 3);
 }
+
+#if SAFETYHOOK_OS_WINDOWS
+// Only Windows traps threads while patching; elsewhere patching code another thread is running is a race.
+TEST(InlineHook, StackedHooksToggledWhileTargetIsRunning) {
+    Xbyak::CodeGenerator cg{};
+    cg.mov(eax, 1);
+    cg.ret();
+
+    const auto fn = cg.getCode<int (*)()>();
+
+    static std::array<SafetyHookInline, 3> hooks{};
+
+    struct Hooks {
+        static int a() { return hooks[0].unsafe_call<int>() + 10; }
+        static int b() { return hooks[1].unsafe_call<int>() + 100; }
+        static int c() { return hooks[2].unsafe_call<int>() + 1000; }
+    };
+
+    hooks[0] = safetyhook::create_inline(fn, Hooks::a);
+    hooks[1] = safetyhook::create_inline(fn, Hooks::b);
+    hooks[2] = safetyhook::create_inline(fn, Hooks::c);
+
+    std::atomic<bool> is_running{true};
+    std::atomic<size_t> calls{};
+    std::atomic<int> bad_result{};
+
+    std::thread worker{[&] {
+        while (is_running.load(std::memory_order_relaxed)) {
+            // Whatever is enabled at the time, a call runs the original code and each hook at most once.
+            const auto result = fn();
+            const auto hooked = result - 1;
+
+            if (hooked % 10 != 0 || hooked / 10 % 10 > 1 || hooked / 100 % 10 > 1 || hooked / 1000 > 1) {
+                bad_result.store(result, std::memory_order_relaxed);
+            }
+
+            calls.fetch_add(1, std::memory_order_relaxed);
+        }
+    }};
+
+    // Toggling one hook at a time in this order goes through every combination of enabled hooks, none included.
+    constexpr std::array<size_t, 8> order{0, 1, 0, 2, 0, 1, 0, 2};
+    auto toggled = true;
+
+    for (auto round = 0; round < 500; ++round) {
+        for (const auto i : order) {
+            auto& hook = hooks[i];
+            toggled = toggled && (hook.enabled() ? hook.disable() : hook.enable()).has_value();
+        }
+    }
+
+    is_running.store(false, std::memory_order_relaxed);
+    worker.join();
+
+    for (auto& hook : hooks) {
+        hook.reset();
+    }
+
+    EXPECT_TRUE(toggled);
+    EXPECT_GT(calls.load(), 0u);
+    EXPECT_EQ(bad_result.load(), 0);
+    EXPECT_EQ(fn(), 1);
+}
+#endif
 
 TEST(InlineHook, FunctionWithMultipleArgsHooked) {
     struct Target {
