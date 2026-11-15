@@ -287,16 +287,19 @@ TEST(InlineHook, StackedHooksToggledWhileTargetIsRunning) {
 
     std::atomic<bool> is_running{true};
     std::atomic<size_t> calls{};
+    std::atomic<size_t> bad_calls{};
     std::atomic<int> bad_result{};
 
     std::thread worker{[&] {
         while (is_running.load(std::memory_order_relaxed)) {
-            // Whatever is enabled at the time, a call runs the original code and each hook at most once.
+            // Whatever is enabled at the time, a call runs the original code and each hook at most once. The check is
+            // unsigned so that no negative result passes it.
             const auto result = fn();
-            const auto hooked = result - 1;
+            const auto hooked = static_cast<unsigned>(result) - 1;
 
             if (hooked % 10 != 0 || hooked / 10 % 10 > 1 || hooked / 100 % 10 > 1 || hooked / 1000 > 1) {
                 bad_result.store(result, std::memory_order_relaxed);
+                bad_calls.fetch_add(1, std::memory_order_relaxed);
             }
 
             calls.fetch_add(1, std::memory_order_relaxed);
@@ -323,7 +326,7 @@ TEST(InlineHook, StackedHooksToggledWhileTargetIsRunning) {
 
     EXPECT_TRUE(toggled);
     EXPECT_GT(calls.load(), 0u);
-    EXPECT_EQ(bad_result.load(), 0);
+    EXPECT_EQ(bad_calls.load(), 0u) << "last bad result: " << bad_result.load();
     EXPECT_EQ(fn(), 1);
 }
 #endif
