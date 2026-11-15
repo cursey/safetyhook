@@ -237,14 +237,18 @@ static std::expected<void, OsError> aim_patch(uint8_t* target, Site& site, uint8
             site.entry_destination = destination;
         }
     } else if (site.entry != target) {
-        // E9: the patch jumps to the redirect at the end of the trampoline.
-        write_redirect(site.entry, destination);
-        site.entry_destination = destination;
-        result = trap_threads(
-            target, size, site.trampoline, site.trampoline_size, site.ips_to_trampoline, [&site, target, size] {
-                std::fill_n(target, size, static_cast<uint8_t>(0x90));
-                store(target, make_jmp_e9(target, site.entry));
-            });
+        // E9: the patch jumps to the redirect at the end of the trampoline, which a thread that took the previous patch
+        // may still be about to run.
+        result = redirect(site.entry, destination);
+
+        if (result) {
+            site.entry_destination = destination;
+            result = trap_threads(
+                target, size, site.trampoline, site.trampoline_size, site.ips_to_trampoline, [&site, target, size] {
+                    std::fill_n(target, size, static_cast<uint8_t>(0x90));
+                    store(target, make_jmp_e9(target, site.entry));
+                });
+        }
     } else {
         // FF: the patch is the redirect.
         result = trap_threads(
