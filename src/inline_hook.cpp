@@ -220,8 +220,16 @@ static std::expected<void, OsError> aim_patch(uint8_t* target, Site& site, uint8
     std::expected<void, OsError> result{};
 
     if (destination == nullptr) {
-        result = trap_threads(site.trampoline, site.trampoline_size, target, size, site.ips_to_original,
+        // Threads in the relocated code finish there. A trap sending them back to the target would outlast this and
+        // fire whenever the trampoline's page is trapped again, running the hooks a second time once they're enabled.
+        result = trap_threads(target, size, target, size, {},
             [&site, target] { std::copy(site.original_bytes.begin(), site.original_bytes.end(), target); });
+
+        // That leaves a trap for the target that moves nothing. `trap_threads` takes one on `VirtualProtect` to mean
+        // it's still hooked, so it's dropped.
+        if (result) {
+            forget_traps(target, size);
+        }
     } else if (site.patched_to != nullptr) {
         result = redirect(site.entry, destination);
 
