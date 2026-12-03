@@ -92,7 +92,7 @@ std::expected<VmBasicInfo, OsError> vm_query(uint8_t* address) {
     access.execute = (mbi.Protect & (PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE)) != 0;
 
     VmBasicInfo info{};
-    // Free memory has no allocation base; report where the free region starts.
+    // Free memory has no allocation base; report the queried page instead.
     info.address = static_cast<uint8_t*>(mbi.State == MEM_FREE ? mbi.BaseAddress : mbi.AllocationBase);
     info.size = mbi.RegionSize;
     info.access = access;
