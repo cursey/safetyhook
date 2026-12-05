@@ -1,3 +1,4 @@
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <string>
@@ -92,6 +93,243 @@ TEST(InlineHook, FunctionHookedMultipleTimes) {
     hook1.reset();
     hook0.reset();
 }
+
+namespace {
+SafetyHookInline *bob_slot, *alice_slot, *eve_slot, *carol_slot;
+std::string bob(std::string n) {
+    return bob_slot->call<std::string>(n + " and bob");
+}
+std::string alice(std::string n) {
+    return alice_slot->call<std::string>(n + " and alice");
+}
+std::string eve(std::string n) {
+    return eve_slot->call<std::string>(n + " and eve");
+}
+std::string carol(std::string n) {
+    return carol_slot->call<std::string>(n + " and carol");
+}
+} // namespace
+
+TEST(InlineHook, MiddleHookRemovedFromChain) {
+    struct Target {
+        SAFETYHOOK_NOINLINE static std::string fn(std::string name) { return "hello " + name; }
+    };
+
+    SafetyHookInline a, b, c;
+    bob_slot = &a;
+    alice_slot = &b;
+    eve_slot = &c;
+    a = safetyhook::create_inline(Target::fn, bob);   // bottom
+    b = safetyhook::create_inline(Target::fn, alice); // middle
+    c = safetyhook::create_inline(Target::fn, eve);   // top
+
+    EXPECT_EQ(Target::fn("world"), "hello world and eve and alice and bob"sv);
+
+    // Remove the middle hook; the others must remain.
+    b.reset();
+    for (int i = 0; i < 16; ++i) {
+        EXPECT_EQ(Target::fn("world"), "hello world and eve and bob"sv);
+    }
+
+    c.reset();
+    EXPECT_EQ(Target::fn("world"), "hello world and bob"sv);
+
+    a.reset();
+    EXPECT_EQ(Target::fn("world"), "hello world"sv);
+}
+
+TEST(InlineHook, HooksRemovedInArbitraryOrder) {
+    struct Target {
+        SAFETYHOOK_NOINLINE static std::string fn(std::string name) { return "hello " + name; }
+    };
+
+    SafetyHookInline a, b, c, d;
+    bob_slot = &a;
+    alice_slot = &b;
+    eve_slot = &c;
+    carol_slot = &d;
+    a = safetyhook::create_inline(Target::fn, bob);
+    b = safetyhook::create_inline(Target::fn, alice);
+    c = safetyhook::create_inline(Target::fn, eve);
+    d = safetyhook::create_inline(Target::fn, carol);
+
+    EXPECT_EQ(Target::fn("world"), "hello world and carol and eve and alice and bob"sv);
+
+    b.reset(); // middle (alice)
+    EXPECT_EQ(Target::fn("world"), "hello world and carol and eve and bob"sv);
+
+    a.reset(); // bottom (bob)
+    EXPECT_EQ(Target::fn("world"), "hello world and carol and eve"sv);
+
+    d.reset(); // top (carol)
+    EXPECT_EQ(Target::fn("world"), "hello world and eve"sv);
+
+    c.reset(); // last (eve)
+    EXPECT_EQ(Target::fn("world"), "hello world"sv);
+}
+
+TEST(InlineHook, MiddleHookReenabledKeepsItsPlace) {
+    struct Target {
+        SAFETYHOOK_NOINLINE static std::string fn(std::string name) { return "hello " + name; }
+    };
+
+    SafetyHookInline a, b, c;
+    bob_slot = &a;
+    alice_slot = &b;
+    eve_slot = &c;
+    a = safetyhook::create_inline(Target::fn, bob);
+    b = safetyhook::create_inline(Target::fn, alice);
+    c = safetyhook::create_inline(Target::fn, eve);
+
+    ASSERT_TRUE(b.disable().has_value());
+    EXPECT_FALSE(b.enabled());
+    EXPECT_EQ(Target::fn("world"), "hello world and eve and bob"sv);
+    EXPECT_EQ(b.call<std::string>("world"s), "hello world and bob"sv);
+
+    ASSERT_TRUE(b.enable().has_value());
+    EXPECT_EQ(Target::fn("world"), "hello world and eve and alice and bob"sv);
+
+    c.reset();
+    EXPECT_EQ(Target::fn("world"), "hello world and alice and bob"sv);
+
+    a.reset();
+    b.reset();
+    EXPECT_EQ(Target::fn("world"), "hello world"sv);
+}
+
+TEST(InlineHook, HookReenabledAfterHookBelowRemoved) {
+    struct Target {
+        SAFETYHOOK_NOINLINE static std::string fn(std::string name) { return "hello " + name; }
+    };
+
+    SafetyHookInline a, b;
+    bob_slot = &a;
+    alice_slot = &b;
+    a = safetyhook::create_inline(Target::fn, bob);
+    b = safetyhook::create_inline(Target::fn, alice);
+
+    // a built the relocated code b's trampoline leads to; remove it while b is disabled.
+    ASSERT_TRUE(b.disable().has_value());
+    a.reset();
+    ASSERT_TRUE(b.enable().has_value());
+
+    EXPECT_EQ(Target::fn("world"), "hello world and alice"sv);
+
+    b.reset();
+    EXPECT_EQ(Target::fn("world"), "hello world"sv);
+}
+
+TEST(InlineHook, HooksFollowTargetCodeChangedWhileDisabled) {
+    Xbyak::CodeGenerator cg{};
+    cg.mov(eax, 1);
+    cg.ret();
+
+    const auto fn = cg.getCode<int (*)()>();
+    auto* immediate = const_cast<uint8_t*>(cg.getCode()) + 1; // mov eax, imm32
+
+    static SafetyHookInline* old_hook_ptr{};
+    static SafetyHookInline* new_hook_ptr{};
+
+    struct Hooks {
+        static int old_fn() { return old_hook_ptr->call<int>() + 10; }
+        static int new_fn() { return new_hook_ptr->call<int>() + 100; }
+    };
+
+    SafetyHookInline old_hook;
+    SafetyHookInline new_hook;
+    old_hook_ptr = &old_hook;
+    new_hook_ptr = &new_hook;
+
+    old_hook = safetyhook::create_inline(fn, Hooks::old_fn);
+    EXPECT_EQ(fn(), 11);
+
+    // The target's code changes while no hook on it is enabled, then the hook is enabled again.
+    ASSERT_TRUE(old_hook.disable().has_value());
+    *immediate = 2;
+    ASSERT_TRUE(old_hook.enable().has_value());
+    EXPECT_EQ(fn(), 12);
+
+    // It changes again, then a new hook is stacked on.
+    ASSERT_TRUE(old_hook.disable().has_value());
+    EXPECT_EQ(fn(), 2);
+    *immediate = 3;
+    new_hook = safetyhook::create_inline(fn, Hooks::new_fn);
+    EXPECT_EQ(fn(), 103);
+
+    ASSERT_TRUE(old_hook.enable().has_value());
+    EXPECT_EQ(fn(), 113);
+
+    new_hook.reset();
+    old_hook.reset();
+    EXPECT_EQ(fn(), 3);
+}
+
+#if SAFETYHOOK_OS_WINDOWS
+// Only Windows traps threads while patching; elsewhere patching code another thread is running is a race.
+TEST(InlineHook, StackedHooksToggledWhileTargetIsRunning) {
+    Xbyak::CodeGenerator cg{};
+    cg.mov(eax, 1);
+    cg.ret();
+
+    const auto fn = cg.getCode<int (*)()>();
+
+    static std::array<SafetyHookInline, 3> hooks{};
+
+    struct Hooks {
+        static int a() { return hooks[0].unsafe_call<int>() + 10; }
+        static int b() { return hooks[1].unsafe_call<int>() + 100; }
+        static int c() { return hooks[2].unsafe_call<int>() + 1000; }
+    };
+
+    hooks[0] = safetyhook::create_inline(fn, Hooks::a);
+    hooks[1] = safetyhook::create_inline(fn, Hooks::b);
+    hooks[2] = safetyhook::create_inline(fn, Hooks::c);
+
+    std::atomic<bool> is_running{true};
+    std::atomic<size_t> calls{};
+    std::atomic<size_t> bad_calls{};
+    std::atomic<int> bad_result{};
+
+    std::thread worker{[&] {
+        while (is_running.load(std::memory_order_relaxed)) {
+            // Whatever is enabled at the time, a call runs the original code and each hook at most once. The check is
+            // unsigned so that no negative result passes it.
+            const auto result = fn();
+            const auto hooked = static_cast<unsigned>(result) - 1;
+
+            if (hooked % 10 != 0 || hooked / 10 % 10 > 1 || hooked / 100 % 10 > 1 || hooked / 1000 > 1) {
+                bad_result.store(result, std::memory_order_relaxed);
+                bad_calls.fetch_add(1, std::memory_order_relaxed);
+            }
+
+            calls.fetch_add(1, std::memory_order_relaxed);
+        }
+    }};
+
+    // Toggling one hook at a time in this order goes through every combination of enabled hooks, none included.
+    constexpr std::array<size_t, 8> order{0, 1, 0, 2, 0, 1, 0, 2};
+    auto toggled = true;
+
+    for (auto round = 0; round < 500; ++round) {
+        for (const auto i : order) {
+            auto& hook = hooks[i];
+            toggled = toggled && (hook.enabled() ? hook.disable() : hook.enable()).has_value();
+        }
+    }
+
+    is_running.store(false, std::memory_order_relaxed);
+    worker.join();
+
+    for (auto& hook : hooks) {
+        hook.reset();
+    }
+
+    EXPECT_TRUE(toggled);
+    EXPECT_GT(calls.load(), 0u);
+    EXPECT_EQ(bad_calls.load(), 0u) << "last bad result: " << bad_result.load();
+    EXPECT_EQ(fn(), 1);
+}
+#endif
 
 TEST(InlineHook, FunctionWithMultipleArgsHooked) {
     struct Target {
