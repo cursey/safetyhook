@@ -48,7 +48,7 @@ struct VmBasicInfo {
 };
 
 std::expected<uint8_t*, OsError> SAFETYHOOK_API vm_allocate(uint8_t* address, size_t size, VmAccess access);
-void SAFETYHOOK_API vm_free(uint8_t* address);
+void SAFETYHOOK_API vm_free(uint8_t* address, size_t size);
 std::expected<uint32_t, OsError> SAFETYHOOK_API vm_protect(uint8_t* address, size_t size, VmAccess access);
 std::expected<uint32_t, OsError> SAFETYHOOK_API vm_protect(uint8_t* address, size_t size, uint32_t access);
 std::expected<VmBasicInfo, OsError> SAFETYHOOK_API vm_query(uint8_t* address);

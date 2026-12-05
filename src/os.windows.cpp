@@ -46,7 +46,8 @@ std::expected<uint8_t*, OsError> vm_allocate(uint8_t* address, size_t size, VmAc
     return static_cast<uint8_t*>(result);
 }
 
-void vm_free(uint8_t* address) {
+void vm_free(uint8_t* address, [[maybe_unused]] size_t size) {
+    // MEM_RELEASE frees the whole reservation and requires a size of 0.
     VirtualFree(address, 0, MEM_RELEASE);
 }
 

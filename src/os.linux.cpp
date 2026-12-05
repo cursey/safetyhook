@@ -38,8 +38,8 @@ std::expected<uint8_t*, OsError> vm_allocate(uint8_t* address, size_t size, VmAc
     return static_cast<uint8_t*>(result);
 }
 
-void vm_free(uint8_t* address) {
-    munmap(address, 0);
+void vm_free(uint8_t* address, size_t size) {
+    munmap(address, size);
 }
 
 std::expected<uint32_t, OsError> vm_protect(uint8_t* address, size_t size, VmAccess access) {

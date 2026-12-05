@@ -26,6 +26,24 @@ TEST(Allocator, AllocatorReusesFreedMemory) {
     EXPECT_EQ(fourth_allocation->address(), third_allocation->address() + 64);
 }
 
+TEST(Allocator, DestroyingAllocatorReleasesMemory) {
+    uint8_t* address = nullptr;
+
+    {
+        const auto allocator = safetyhook::Allocator::create();
+        auto allocation = allocator->allocate(128);
+
+        ASSERT_TRUE(allocation.has_value());
+
+        address = allocation->data();
+    }
+
+    // The block was unmapped: the query either reports a free region or no mapping at all.
+    const auto info = safetyhook::vm_query(address);
+
+    EXPECT_TRUE(!info.has_value() || info->is_free);
+}
+
 #if SAFETYHOOK_OS_WINDOWS
 #ifndef NOMINMAX
 #define NOMINMAX
