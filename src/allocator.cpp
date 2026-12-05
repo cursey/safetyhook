@@ -283,6 +283,6 @@ bool Allocator::in_range(uint8_t* address, const std::vector<uint8_t*>& desired_
 }
 
 Allocator::Memory::~Memory() {
-    vm_free(address);
+    vm_free(address, size);
 }
 } // namespace safetyhook
