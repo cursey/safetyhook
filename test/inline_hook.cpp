@@ -8,6 +8,14 @@
 #include <safetyhook.hpp>
 #include <xbyak/xbyak.h>
 
+// `SAFETYHOOK_FASTCALL`, except on Linux x86, where that's empty. Passing the first argument in `ECX` there too keeps
+// the instructions that read it short, so the instruction after them gets relocated as well.
+#if SAFETYHOOK_OS_LINUX && SAFETYHOOK_ARCH_X86_32
+#define TEST_FASTCALL __attribute__((fastcall))
+#else
+#define TEST_FASTCALL SAFETYHOOK_FASTCALL
+#endif
+
 using namespace std::literals;
 using namespace Xbyak::util;
 
@@ -258,7 +266,7 @@ TEST(InlineHook, FunctionWithShortConditionalBranchIsHooked) {
     hook_ptr = &hook;
 
     struct Hook {
-        static int SAFETYHOOK_FASTCALL fn(int x) { return hook_ptr->fastcall<int>(x) + 42; };
+        static int TEST_FASTCALL fn(int x) { return hook_ptr->original<int(TEST_FASTCALL*)(int)>()(x) + 42; };
     };
 
     Xbyak::CodeGenerator cg{};
@@ -271,17 +279,14 @@ TEST(InlineHook, FunctionWithShortConditionalBranchIsHooked) {
         cg.mov(eax, 1);
         cg.ret();
         cg.nop(10, false);
-        return cg.getCode<int(SAFETYHOOK_FASTCALL*)(int)>();
+        return cg.getCode<int(TEST_FASTCALL*)(int)>();
     };
 
-#if SAFETYHOOK_OS_WINDOWS
-    constexpr auto param = ecx;
-#elif SAFETYHOOK_OS_LINUX
-#if SAFETYHOOK_ARCH_X86_64
+    // With the argument in a register, `cmp param, 8` is 3 bytes, so the jcc after it is relocated too.
+#if SAFETYHOOK_OS_LINUX && SAFETYHOOK_ARCH_X86_64
     constexpr auto param = edi;
-#elif SAFETYHOOK_ARCH_X86_32
-    auto param = dword[esp + 4];
-#endif
+#else
+    constexpr auto param = ecx;
 #endif
 
     SCOPED_TRACE("JB");
@@ -683,6 +688,147 @@ TEST(InlineHook, FunctionWithShortConditionalBranchIsHooked) {
 
         cg.reset();
     }
+
+    SCOPED_TRACE("JZ with branch hint prefix");
+    {
+        cg.cmp(param, 8);
+        cg.db(0x3E);
+        cg.jz(label);
+        const auto fn = finalize();
+
+        EXPECT_EQ(fn(7), 0);
+        EXPECT_EQ(fn(8), 1);
+        EXPECT_EQ(fn(9), 0);
+
+        hook = safetyhook::create_inline(fn, Hook::fn);
+
+        EXPECT_EQ(fn(7), 42);
+        EXPECT_EQ(fn(8), 43);
+        EXPECT_EQ(fn(9), 42);
+
+        hook.reset();
+
+        EXPECT_EQ(fn(7), 0);
+        EXPECT_EQ(fn(8), 1);
+        EXPECT_EQ(fn(9), 0);
+
+        cg.reset();
+    }
+
+    SCOPED_TRACE("LOOP");
+    {
+        cg.mov(ecx, param);
+        cg.loop(label);
+        const auto fn = finalize();
+
+        EXPECT_EQ(fn(1), 0);
+        EXPECT_EQ(fn(2), 1);
+
+        hook = safetyhook::create_inline(fn, Hook::fn);
+
+        EXPECT_EQ(fn(1), 42);
+        EXPECT_EQ(fn(2), 43);
+
+        hook.reset();
+
+        EXPECT_EQ(fn(1), 0);
+        EXPECT_EQ(fn(2), 1);
+
+        cg.reset();
+    }
+}
+
+TEST(InlineHook, FunctionWithAddressSizePrefixedJcxzIsHooked) {
+    static SafetyHookInline* hook_ptr{};
+    SafetyHookInline hook;
+    hook_ptr = &hook;
+
+    struct Hook {
+        static int SAFETYHOOK_FASTCALL fn(uintptr_t x) { return hook_ptr->fastcall<int>(x) + 42; };
+    };
+
+    Xbyak::CodeGenerator cg{};
+    Xbyak::Label label{};
+
+    // `67 E3` only tests the lower half of the count register. A count with just upper bits set is zero for it but not
+    // for `E3`, so this fails if the prefix gets lost.
+#if SAFETYHOOK_ARCH_X86_64
+#if SAFETYHOOK_OS_WINDOWS
+    cg.mov(rcx, rcx);
+#elif SAFETYHOOK_OS_LINUX
+    cg.mov(rcx, rdi);
+#endif
+    cg.jecxz(label);
+    constexpr uintptr_t upper_bits_only = 1ull << 32;
+#elif SAFETYHOOK_ARCH_X86_32
+#if SAFETYHOOK_OS_WINDOWS
+    cg.mov(ecx, ecx);
+#elif SAFETYHOOK_OS_LINUX
+    cg.mov(ecx, dword[esp + 4]);
+#endif
+    cg.jcxz(label);
+    constexpr uintptr_t upper_bits_only = 1u << 16;
+#endif
+    cg.mov(eax, 0);
+    cg.ret();
+    cg.nop(10, false);
+    cg.L(label);
+    cg.mov(eax, 1);
+    cg.ret();
+    cg.nop(10, false);
+
+    const auto fn = cg.getCode<int(SAFETYHOOK_FASTCALL*)(uintptr_t)>();
+
+    EXPECT_EQ(fn(0), 1);
+    EXPECT_EQ(fn(upper_bits_only), 1);
+    EXPECT_EQ(fn(1), 0);
+
+    hook = safetyhook::create_inline(fn, Hook::fn);
+
+    EXPECT_EQ(fn(0), 43);
+    EXPECT_EQ(fn(upper_bits_only), 43);
+    EXPECT_EQ(fn(1), 42);
+
+    hook.reset();
+
+    EXPECT_EQ(fn(0), 1);
+    EXPECT_EQ(fn(upper_bits_only), 1);
+    EXPECT_EQ(fn(1), 0);
+}
+
+TEST(InlineHook, FunctionWithUnrelocatableShortBranchIsNotHooked) {
+    struct Hook {
+        static void fn() {}
+    };
+
+    Xbyak::CodeGenerator cg{};
+
+    SCOPED_TRACE("Operand size prefix");
+    {
+        // `66` truncates the target to 16 bits (in 32-bit mode, and on AMD in 64-bit mode).
+        Xbyak::Label label{};
+        cg.db(0x66);
+        cg.jz(label);
+        cg.nop(10, false);
+        cg.L(label);
+        cg.ret();
+
+        EXPECT_FALSE(SafetyHookInline::create(cg.getCode<void (*)()>(), Hook::fn).has_value());
+
+        cg.reset();
+    }
+
+    SCOPED_TRACE("Target in the middle of a relocated instruction");
+    {
+        cg.db(0xEB); // `jmp short +1`, into the imm32 of the mov below.
+        cg.db(0x01);
+        cg.mov(eax, 0);
+        cg.ret();
+
+        EXPECT_FALSE(SafetyHookInline::create(cg.getCode<void (*)()>(), Hook::fn).has_value());
+
+        cg.reset();
+    }
 }
 
 TEST(InlineHook, FunctionWithShortJumpInsideTrampoline) {
@@ -714,6 +860,49 @@ TEST(InlineHook, FunctionWithShortJumpInsideTrampoline) {
     hook.reset();
 
     EXPECT_EQ(fn(), 42);
+}
+
+TEST(InlineHook, FunctionWithBackwardJumpInsideTrampoline) {
+    static SafetyHookInline* hook_ptr{};
+
+    struct Hook {
+        static int TEST_FASTCALL fn(int x) { return hook_ptr->original<int(TEST_FASTCALL*)(int)>()(x) + 1; }
+    };
+
+#if SAFETYHOOK_OS_LINUX && SAFETYHOOK_ARCH_X86_64
+    constexpr auto param = edi;
+#else
+    constexpr auto param = ecx;
+#endif
+
+    for (auto type : {Xbyak::CodeGenerator::T_SHORT, Xbyak::CodeGenerator::T_NEAR}) {
+        SCOPED_TRACE(type == Xbyak::CodeGenerator::T_SHORT ? "Short" : "Near");
+
+        SafetyHookInline hook;
+        hook_ptr = &hook;
+        Xbyak::CodeGenerator cg{};
+        Xbyak::Label top{};
+
+        // Count param down to 0, looping back to the first instruction.
+        cg.L(top);
+        cg.dec(param);
+        cg.jnz(top, type);
+        cg.mov(eax, 42);
+        cg.ret();
+        cg.nop(10, false);
+
+        const auto fn = cg.getCode<int(TEST_FASTCALL*)(int)>();
+
+        EXPECT_EQ(fn(3), 42);
+
+        hook = safetyhook::create_inline(fn, Hook::fn);
+
+        EXPECT_EQ(fn(3), 43);
+
+        hook.reset();
+
+        EXPECT_EQ(fn(3), 42);
+    }
 }
 
 TEST(InlineHook, FunctionHookCanBeEnableAndDisabled) {

@@ -7,7 +7,7 @@ SafetyHook is a **C++23** procedure hooking library for Windows x86 and x86_64 s
 * Fixes IP relative displacements of relocated instructions (eg. `lea rax, [rip + 0x1234]`)
 * Fixes relative offsets of relocated instructions (eg. `jmp 0x1234`)
 * Widens short branches into near branches
-* Handles short branches that land within the trampoline
+* Handles branches that land within the trampoline
 * Uses a modern disassembler engine that supports the latest instructions
 * Has a carefully designed API that is hard to misuse
 
