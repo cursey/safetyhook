@@ -417,7 +417,8 @@ std::expected<void, InlineHook::Error> InlineHook::e9_hook(const std::shared_ptr
         return std::unexpected{result.error()};
     }
 
-    // jmp from trampoline to destination.
+    // jmp from trampoline to destination. It's left out of `m_ips_to_original` on purpose: a thread on it has entered
+    // the hook, and keeps going to the destination when the hook is disabled.
     src = reinterpret_cast<uint8_t*>(&trampoline_epilogue->jmp_to_destination);
     dst = m_destination;
 

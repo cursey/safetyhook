@@ -71,6 +71,9 @@ using ThreadContext = void*;
 
 /// @brief Runs `run_fn` while holding threads that execute in [from, from + from_size) or [to, to + to_size). A held
 /// thread in `from` is moved to the address `ip_map` gives for its IP.
+/// @note Only threads that execute in the range while `run_fn` runs are held and moved. A thread that is already in
+/// `from` but doesn't run in that window (e.g. it's descheduled) isn't moved, and runs the new bytes when it continues.
+/// On Linux, threads aren't moved at all.
 void SAFETYHOOK_API trap_threads(uint8_t* from, size_t from_size, uint8_t* to, size_t to_size,
     const std::vector<std::pair<uint8_t*, uint8_t*>>& ip_map, const std::function<void()>& run_fn);
 

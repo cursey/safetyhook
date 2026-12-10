@@ -275,6 +275,8 @@ private:
         auto* ip = reinterpret_cast<uint8_t*>(ctx->Eip);
 #endif
 
+        // An IP that isn't in the map (the middle of an instruction, or the trampoline's jmp to the destination) stays
+        // where it is: the thread faults again until the protections are restored, then runs whatever is there.
         auto new_ip =
             std::find_if(trap->ip_map.begin(), trap->ip_map.end(), [ip](const auto& pair) { return pair.first == ip; });
 
