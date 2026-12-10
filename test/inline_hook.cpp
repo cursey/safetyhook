@@ -715,6 +715,33 @@ TEST(InlineHook, FunctionWithShortConditionalBranchIsHooked) {
         cg.reset();
     }
 
+    SCOPED_TRACE("JZ with address-size prefix");
+    {
+        // `67` doesn't change a `jz`'s target, so the trampoline drops it.
+        cg.cmp(param, 8);
+        cg.db(0x67);
+        cg.jz(label);
+        const auto fn = finalize();
+
+        EXPECT_EQ(fn(7), 0);
+        EXPECT_EQ(fn(8), 1);
+        EXPECT_EQ(fn(9), 0);
+
+        hook = safetyhook::create_inline(fn, Hook::fn);
+
+        EXPECT_EQ(fn(7), 42);
+        EXPECT_EQ(fn(8), 43);
+        EXPECT_EQ(fn(9), 42);
+
+        hook.reset();
+
+        EXPECT_EQ(fn(7), 0);
+        EXPECT_EQ(fn(8), 1);
+        EXPECT_EQ(fn(9), 0);
+
+        cg.reset();
+    }
+
     SCOPED_TRACE("LOOP");
     {
         cg.mov(ecx, param);

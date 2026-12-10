@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <cassert>
 #include <iterator>
 #include <optional>
 
@@ -296,7 +297,9 @@ std::expected<void, InlineHook::Error> InlineHook::e9_hook(const std::shared_ptr
 
     m_trampoline = std::move(*trampoline_allocation);
 
-    for (auto ip = m_target, tramp_ip = m_trampoline.data(); ip < m_target + m_original_bytes.size(); ip += ix.length) {
+    auto* tramp_ip = m_trampoline.data();
+
+    for (auto ip = m_target; ip < m_target + m_original_bytes.size(); ip += ix.length) {
         if (!decode(&ix, ip)) {
             m_trampoline.free();
             return std::unexpected{Error::failed_to_decode_instruction(ip)};
@@ -309,6 +312,7 @@ std::expected<void, InlineHook::Error> InlineHook::e9_hook(const std::shared_ptr
             const auto target_address = ip + ix.length + ix.raw.disp.value;
             const auto new_disp = target_address - (tramp_ip + ix.length);
             store(tramp_ip + ix.raw.disp.offset, static_cast<int32_t>(new_disp));
+            tramp_ip += ix.length;
         } else if (is_relative) {
             auto target_address = ip + ix.length + ix.raw.imm[0].value.s;
 
@@ -336,7 +340,7 @@ std::expected<void, InlineHook::Error> InlineHook::e9_hook(const std::shared_ptr
                 push.value = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(ip + ix.length));
                 store(tramp_ip, push);
                 store(tramp_ip + sizeof(push), make_jmp_e9(tramp_ip + sizeof(push), target_address));
-                tramp_ip += relocated_length(ix);
+                tramp_ip += sizeof(push) + sizeof(JmpE9);
                 continue;
             }
 #endif
@@ -345,15 +349,19 @@ std::expected<void, InlineHook::Error> InlineHook::e9_hook(const std::shared_ptr
                 std::copy_n(ip, ix.length, tramp_ip);
                 const auto new_disp = target_address - (tramp_ip + ix.length);
                 store(tramp_ip + ix.raw.imm[0].offset, static_cast<int32_t>(new_disp));
+                tramp_ip += ix.length;
             } else if (ix.meta.category == ZYDIS_CATEGORY_UNCOND_BR) {
                 store(tramp_ip, make_jmp_e9(tramp_ip, target_address));
+                tramp_ip += sizeof(JmpE9);
             } else if ((ix.opcode & 0xF0) == 0x70) {
                 // `jcc rel8` (70..7F) -> `jcc rel32` (0F 80..8F). The prefixes that can be left (branch hints, `BND`,
-                // `REX`, `67`) don't change the target, so they're dropped.
+                // `REX`, `67`) are dropped. None of them changes the target: only the operand size truncates it (`66`
+                // is refused above), and `67` only picks the count register of `LOOP`/`JCXZ`.
                 Jcc0F8x jcc{};
                 jcc.opcode1 |= ix.opcode & 0x0F;
                 jcc.offset = static_cast<uint32_t>(target_address - (tramp_ip + sizeof(jcc)));
                 store(tramp_ip, jcc);
+                tramp_ip += sizeof(jcc);
             } else {
                 // `LOOP`/`LOOPE`/`LOOPNE`/`JCXZ`/`JECXZ`/`JRCXZ` have no rel32 form. Copy the instruction as is (its
                 // `67` prefix picks the count register) and aim it at a `jmp rel32`:
@@ -370,13 +378,17 @@ std::expected<void, InlineHook::Error> InlineHook::e9_hook(const std::shared_ptr
                 store(tramp_ip + ix.raw.imm[0].offset, static_cast<int8_t>(sizeof(jmp_to_not_taken)));
                 store(tramp_ip + ix.length, jmp_to_not_taken);
                 store(jmp_to_target, make_jmp_e9(jmp_to_target, target_address));
+                tramp_ip = jmp_to_target + sizeof(JmpE9);
             }
         } else {
             std::copy_n(ip, ix.length, tramp_ip);
+            tramp_ip += ix.length;
         }
-
-        tramp_ip += relocated_length(ix);
     }
+
+    // The first pass sized the trampoline with `relocated_length`, so the code written here has to end exactly where
+    // the epilogue starts.
+    assert(tramp_ip == m_trampoline.data() + m_trampoline_size - sizeof(TrampolineEpilogueE9));
 
     auto trampoline_epilogue = reinterpret_cast<TrampolineEpilogueE9*>(
         m_trampoline.address() + m_trampoline_size - sizeof(TrampolineEpilogueE9));
