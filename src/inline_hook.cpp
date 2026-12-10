@@ -58,6 +58,11 @@ struct TrampolineEpilogueE9 {
     JmpE9 jmp_to_original{};
     JmpE9 jmp_to_destination{};
 };
+
+struct PushImm32 {
+    uint8_t opcode{0x68};
+    uint32_t value{0};
+};
 #endif
 #pragma pack(pop)
 
@@ -127,8 +132,15 @@ static bool decode(ZydisDecodedInstruction* ix, uint8_t* ip) {
     return ZYAN_SUCCESS(ZydisDecoderDecodeInstruction(&decoder, nullptr, ip, 15, ix));
 }
 
-// The size of an instruction once it's copied into the trampoline, where short branches get longer.
+// The size of an instruction once it's copied into the trampoline, where short branches and x86 calls get longer.
 static size_t relocated_length(const ZydisDecodedInstruction& ix) {
+#if SAFETYHOOK_ARCH_X86_32
+    // `push imm32; jmp rel32`. See `e9_hook`.
+    if (ix.meta.category == ZYDIS_CATEGORY_CALL && (ix.attributes & ZYDIS_ATTRIB_IS_RELATIVE) != 0) {
+        return sizeof(PushImm32) + sizeof(JmpE9);
+    }
+#endif
+
     if (ix.meta.branch_type != ZYDIS_BRANCH_TYPE_SHORT) {
         return ix.length;
     }
@@ -146,42 +158,6 @@ static size_t relocated_length(const ZydisDecodedInstruction& ix) {
     // `LOOP`/`LOOPE`/`LOOPNE`/`JCXZ`/`JECXZ`/`JRCXZ` keep their rel8 and go through a `jmp rel32`. See `e9_hook`.
     return ix.length + sizeof(JmpEB) + sizeof(JmpE9);
 }
-
-#if SAFETYHOOK_ARCH_X86_32
-static std::optional<uint8_t> x86_get_pc_thunk_register(uint8_t* ip, const ZydisDecodedInstruction& ix) {
-    if (ix.mnemonic != ZYDIS_MNEMONIC_CALL || ix.raw.imm[0].size != 32) {
-        return std::nullopt;
-    }
-
-    const auto* thunk_ip = ip + ix.length + static_cast<int32_t>(ix.raw.imm[0].value.s);
-    ZydisDecodedInstruction mov_ix{};
-    ZydisDecodedInstruction ret_ix{};
-
-    if (!decode(&mov_ix, const_cast<uint8_t*>(thunk_ip)) ||
-        !decode(&ret_ix, const_cast<uint8_t*>(thunk_ip + mov_ix.length))) {
-        return std::nullopt;
-    }
-
-    // GNU i386 PIC thunks have this body: mov r32, [esp]; ret.
-    if (mov_ix.mnemonic != ZYDIS_MNEMONIC_MOV || mov_ix.length != 3 || ret_ix.mnemonic != ZYDIS_MNEMONIC_RET ||
-        ret_ix.length != 1 || thunk_ip[0] != 0x8B || thunk_ip[2] != 0x24 || thunk_ip[mov_ix.length] != 0xC3) {
-        return std::nullopt;
-    }
-
-    const auto modrm = thunk_ip[1];
-
-    if ((modrm & 0xC7) != 0x04) {
-        return std::nullopt;
-    }
-
-    return (modrm >> 3) & 0x07;
-}
-
-static void emit_mov_r32_imm32(uint8_t* ip, uint8_t reg, uint8_t* value) {
-    *ip = static_cast<uint8_t>(0xB8 + reg);
-    store(ip + 1, static_cast<uint32_t>(reinterpret_cast<uintptr_t>(value)));
-}
-#endif
 
 std::expected<InlineHook, InlineHook::Error> InlineHook::create(void* target, void* destination, Flags flags) {
     return create(Allocator::global(), target, destination, flags);
@@ -285,6 +261,16 @@ std::expected<void, InlineHook::Error> InlineHook::e9_hook(const std::shared_ptr
             return std::unexpected{Error::unsupported_instruction_in_trampoline(ip)};
         }
 
+#if SAFETYHOOK_ARCH_X86_64
+        // x64 copies calls as calls: `push imm32` can't hold a 64-bit return address, and a `ret` without its `call`
+        // breaks shadow stacks (see the x86 case below). A copied `call $+5` would then push a trampoline address for
+        // the code after it to read, so refuse it. `call [rip + x]` has no immediate and is fine.
+        if (ix.mnemonic == ZYDIS_MNEMONIC_CALL && (ix.attributes & ZYDIS_ATTRIB_IS_RELATIVE) != 0 &&
+            ix.raw.imm[0].size == 32 && ix.raw.imm[0].value.s == 0) {
+            return std::unexpected{Error::unsupported_instruction_in_trampoline(ip)};
+        }
+#endif
+
         if (is_relative) {
             if (ix.raw.disp.size == 32) {
                 const auto target_address = ip + ix.length + static_cast<int32_t>(ix.raw.disp.value);
@@ -318,14 +304,6 @@ std::expected<void, InlineHook::Error> InlineHook::e9_hook(const std::shared_ptr
 
         const auto is_relative = (ix.attributes & ZYDIS_ATTRIB_IS_RELATIVE) != 0;
 
-#if SAFETYHOOK_ARCH_X86_32
-        if (auto thunk_reg = x86_get_pc_thunk_register(ip, ix); thunk_reg) {
-            emit_mov_r32_imm32(tramp_ip, *thunk_reg, ip + ix.length);
-            tramp_ip += ix.length;
-            continue;
-        }
-#endif
-
         if (is_relative && ix.raw.disp.size == 32) {
             std::copy_n(ip, ix.length, tramp_ip);
             const auto target_address = ip + ix.length + ix.raw.disp.value;
@@ -347,6 +325,21 @@ std::expected<void, InlineHook::Error> InlineHook::e9_hook(const std::shared_ptr
 
                 target_address = m_trampoline.data() + relocated->second;
             }
+
+#if SAFETYHOOK_ARCH_X86_32
+            // A copied call would return into the trampoline, and code reading its return address (like GCC's PC thunks
+            // or clang's `call $+5; pop eax`) would get a trampoline address. A call is at least 5 bytes, so it's
+            // always the last instruction copied: push the original return address and jump, so the callee returns
+            // straight to the original function. 32-bit code has no shadow stack for the `ret` to upset.
+            if (ix.meta.category == ZYDIS_CATEGORY_CALL) {
+                PushImm32 push{};
+                push.value = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(ip + ix.length));
+                store(tramp_ip, push);
+                store(tramp_ip + sizeof(push), make_jmp_e9(tramp_ip + sizeof(push), target_address));
+                tramp_ip += relocated_length(ix);
+                continue;
+            }
+#endif
 
             if (ix.raw.imm[0].size == 32) {
                 std::copy_n(ip, ix.length, tramp_ip);
