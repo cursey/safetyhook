@@ -8,6 +8,10 @@
 #include <safetyhook.hpp>
 #include <xbyak/xbyak.h>
 
+#if SAFETYHOOK_OS_WINDOWS
+#include <windows.h>
+#endif
+
 // `SAFETYHOOK_FASTCALL`, except on Linux x86, where that's empty. Passing the first argument in `ECX` there too keeps
 // the instructions that read it short, so the instruction after them gets relocated as well.
 #if SAFETYHOOK_OS_LINUX && SAFETYHOOK_ARCH_X86_32
@@ -224,6 +228,167 @@ TEST(InlineHook, ActiveFunctionIsHookedAndUnhooked) {
 
     EXPECT_EQ(Target::say_hello(0), "Hello #0"sv);
     EXPECT_GT(count.load(std::memory_order_relaxed), 0);
+}
+
+// Calls `entry(arg)` on another thread while the pages of `from` and `to` can't be executed, so the call faults like a
+// thread that is in the patched bytes while a hook is enabled or disabled. Returns where it faults next outside
+// `from`'s page, which is where a trap moved it, or null if it's still there after half a second.
+static uint8_t* where_trap_moves(uint8_t* from, uint8_t* to, uint8_t* entry, uintptr_t arg) {
+    static uintptr_t from_page{};
+    static std::atomic<uint8_t*> moved_to{};
+    from_page = reinterpret_cast<uintptr_t>(from) & ~uintptr_t{0xFFF};
+    moved_to = nullptr;
+
+    // Added after safetyhook's handler, but first in line, so it sees each fault before the trap handles it.
+    struct Handler {
+        static LONG CALLBACK fn(PEXCEPTION_POINTERS exp) {
+            auto* record = exp->ExceptionRecord;
+            auto address = record->ExceptionInformation[1];
+
+            if (record->ExceptionCode == EXCEPTION_ACCESS_VIOLATION &&
+                record->ExceptionInformation[0] == EXCEPTION_EXECUTE_FAULT &&
+                (address & ~uintptr_t{0xFFF}) != from_page) {
+                uint8_t* none{};
+                moved_to.compare_exchange_strong(none, reinterpret_cast<uint8_t*>(address));
+            }
+
+            return EXCEPTION_CONTINUE_SEARCH;
+        }
+    };
+
+    auto handler = AddVectoredExceptionHandler(1, Handler::fn);
+    DWORD from_protect{};
+    DWORD to_protect{};
+    VirtualProtect(to, 1, PAGE_READWRITE, &to_protect);
+    VirtualProtect(from, 1, PAGE_READWRITE, &from_protect);
+
+    std::thread thread{[entry, arg] { reinterpret_cast<void(SAFETYHOOK_FASTCALL*)(uintptr_t)>(entry)(arg); }};
+
+    for (auto i = 0; i < 50 && moved_to == nullptr; ++i) {
+        std::this_thread::sleep_for(10ms);
+    }
+
+    auto result = moved_to.load();
+    VirtualProtect(from, 1, from_protect, &from_protect);
+    VirtualProtect(to, 1, to_protect, &to_protect);
+    thread.join();
+    RemoveVectoredExceptionHandler(handler);
+
+    return result;
+}
+
+TEST(InlineHook, ThreadInRelocatedCodeIsMovedOnHookAndUnhook) {
+    struct Hook {
+        static void SAFETYHOOK_FASTCALL fn(uintptr_t) {}
+    };
+
+    // In the trampoline `jz` grows to 6 bytes, and `loope` gets a `jmp short` (at 8) and a `jmp` to `next` (at 10)
+    // after it, so `ret` is at 15. The count in `ECX` is 1, so `loope` doesn't loop.
+    Xbyak::CodeGenerator cg{};
+    Xbyak::Label next{};
+    cg.jz(next, Xbyak::CodeGenerator::T_SHORT);
+    cg.L(next);
+    cg.loope(next);
+    cg.ret();
+
+    auto* fn = const_cast<uint8_t*>(cg.getCode());
+    auto hook = SafetyHookInline::create(fn, Hook::fn);
+    ASSERT_TRUE(hook.has_value());
+    auto* tramp = hook->trampoline().data();
+
+    // The traps from hooking and unhooking are kept, so a call into a page that can't be executed faults like a thread
+    // caught while the hook was written, and has to go to the same instruction on the other side.
+    EXPECT_EQ(where_trap_moves(fn, tramp, fn, 1), tramp);
+    EXPECT_EQ(where_trap_moves(fn, tramp, fn + 2, 1), tramp + 6);
+    EXPECT_EQ(where_trap_moves(fn, tramp, fn + 4, 1), tramp + 15);
+
+    ASSERT_TRUE(hook->disable().has_value());
+
+    EXPECT_EQ(where_trap_moves(tramp, fn, tramp, 1), fn);
+    EXPECT_EQ(where_trap_moves(tramp, fn, tramp + 6, 1), fn + 2);
+    EXPECT_EQ(where_trap_moves(tramp, fn, tramp + 8, 1), fn + 4);
+    EXPECT_EQ(where_trap_moves(tramp, fn, tramp + 10, 1), fn + 2);
+    EXPECT_EQ(where_trap_moves(tramp, fn, tramp + 15, 1), fn + 4);
+}
+
+TEST(InlineHook, ThreadIsNotMovedByTrapOfFreedTrampoline) {
+    struct Hook {
+        static void SAFETYHOOK_FASTCALL fn(uintptr_t) {}
+    };
+
+    // `other` is hooked and unhooked first, so its trampoline is freed and `fn`'s trampoline reuses the memory. A
+    // thread that faults at its start (like one moved there while `fn` is hooked) has to wait to run `fn`'s trampoline,
+    // rather than be sent to `other` by the trap left over from unhooking it.
+    Xbyak::CodeGenerator cg{};
+    cg.mov(eax, 42);
+    cg.ret();
+    cg.nop(10, false);
+    auto other_offset = cg.getSize();
+    cg.mov(eax, 1);
+    cg.ret();
+
+    auto* fn = const_cast<uint8_t*>(cg.getCode());
+    auto* other = fn + other_offset;
+    auto allocator = safetyhook::Allocator::create();
+
+    auto other_hook = SafetyHookInline::create(allocator, other, Hook::fn);
+    ASSERT_TRUE(other_hook.has_value());
+    auto* tramp = other_hook->trampoline().data();
+    other_hook->reset();
+
+    auto hook = SafetyHookInline::create(allocator, fn, Hook::fn);
+    ASSERT_TRUE(hook.has_value());
+    ASSERT_EQ(hook->trampoline().data(), tramp);
+
+    EXPECT_EQ(where_trap_moves(tramp, other, tramp, 0), nullptr);
+}
+
+TEST(InlineHook, WriteFaultOnHookedCodeIsPassedOn) {
+    struct Target {
+        SAFETYHOOK_NOINLINE static int fn() {
+            volatile int x = 42;
+            return x;
+        }
+    };
+
+    struct Hook {
+        static int fn() { return 0; }
+    };
+
+    auto hook = SafetyHookInline::create(Target::fn, Hook::fn);
+    ASSERT_TRUE(hook.has_value());
+
+    // A write to hooked code is a real fault that later handlers have to see. This handler is added last, so it only
+    // sees the fault if the trap handler passes it on.
+    static uint8_t* target{};
+    static auto seen = 0;
+    target = reinterpret_cast<uint8_t*>(Target::fn);
+    seen = 0;
+
+    struct Handler {
+        static LONG CALLBACK fn(PEXCEPTION_POINTERS exp) {
+            auto* record = exp->ExceptionRecord;
+
+            if (record->ExceptionCode != EXCEPTION_ACCESS_VIOLATION ||
+                record->ExceptionInformation[1] != reinterpret_cast<ULONG_PTR>(target)) {
+                return EXCEPTION_CONTINUE_SEARCH;
+            }
+
+            ++seen;
+            return EXCEPTION_CONTINUE_EXECUTION;
+        }
+    };
+
+    auto handler = AddVectoredExceptionHandler(0, Handler::fn);
+    ASSERT_NE(handler, nullptr);
+
+    // Raise the exception the CPU would for a write to the first byte, without having to recover from a real write.
+    ULONG_PTR info[]{EXCEPTION_WRITE_FAULT, reinterpret_cast<ULONG_PTR>(target)};
+    RaiseException(EXCEPTION_ACCESS_VIOLATION, 0, 2, info);
+
+    RemoveVectoredExceptionHandler(handler);
+
+    EXPECT_EQ(seen, 1);
 }
 #endif
 

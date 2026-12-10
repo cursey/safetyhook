@@ -163,10 +163,10 @@ struct TrapInfo {
     uint8_t* from_page_start;
     uint8_t* from_page_end;
     uint8_t* from;
+    size_t from_size;
     uint8_t* to_page_start;
     uint8_t* to_page_end;
-    uint8_t* to;
-    size_t len;
+    std::vector<std::pair<uint8_t*, uint8_t*>> ip_map;
 };
 
 class TrapManager final {
@@ -185,7 +185,7 @@ public:
 
     TrapInfo* find_trap(uint8_t* address) {
         auto search = std::find_if(m_traps.begin(), m_traps.end(), [address](auto& trap) {
-            return address >= trap.second.from && address < trap.second.from + trap.second.len;
+            return address >= trap.second.from && address < trap.second.from + trap.second.from_size;
         });
 
         if (search == m_traps.end()) {
@@ -215,15 +215,28 @@ public:
         return nullptr;
     }
 
-    void add_trap(uint8_t* from, uint8_t* to, size_t len) {
+    void add_trap(uint8_t* from, size_t from_size, uint8_t* to, size_t to_size,
+        const std::vector<std::pair<uint8_t*, uint8_t*>>& ip_map) {
         TrapInfo info{};
         info.from_page_start = align_down(from, 0x1000);
-        info.from_page_end = align_up(from + len, 0x1000);
+        info.from_page_end = align_up(from + from_size, 0x1000);
         info.from = from;
+        info.from_size = from_size;
         info.to_page_start = align_down(to, 0x1000);
-        info.to_page_end = align_up(to + len, 0x1000);
-        info.to = to;
-        info.len = len;
+        info.to_page_end = align_up(to + to_size, 0x1000);
+        info.ip_map = ip_map;
+
+        // Traps are kept, so a fault that's still being handled after `trap_threads` returns is still caught. An older
+        // trap whose `from` overlaps this trap's `to` describes code that used to be there (this hook before it was
+        // disabled, or a freed trampoline whose memory was reused). It would send the threads this trap moves into `to`
+        // to the wrong place, so it's dropped.
+        for (auto it = m_traps.begin(); it != m_traps.end();) {
+            if (it->second.from < to + to_size && to < it->second.from + it->second.from_size) {
+                it = m_traps.erase(it);
+            } else {
+                ++it;
+            }
+        }
 
         m_traps.insert_or_assign(from, std::move(info));
     }
@@ -235,7 +248,10 @@ private:
     static LONG CALLBACK trap_handler(PEXCEPTION_POINTERS exp) {
         auto exception_code = exp->ExceptionRecord->ExceptionCode;
 
-        if (exception_code != EXCEPTION_ACCESS_VIOLATION) {
+        // Trapped pages only lose execute access, so any other fault is a real one, and resuming it would just fault
+        // again forever.
+        if (exception_code != EXCEPTION_ACCESS_VIOLATION ||
+            exp->ExceptionRecord->ExceptionInformation[0] != EXCEPTION_EXECUTE_FAULT) {
             return EXCEPTION_CONTINUE_SEARCH;
         }
 
@@ -253,8 +269,17 @@ private:
 
         auto* ctx = exp->ContextRecord;
 
-        for (size_t i = 0; i < trap->len; i++) {
-            fix_ip(ctx, trap->from + i, trap->to + i);
+#if SAFETYHOOK_ARCH_X86_64
+        auto* ip = reinterpret_cast<uint8_t*>(ctx->Rip);
+#elif SAFETYHOOK_ARCH_X86_32
+        auto* ip = reinterpret_cast<uint8_t*>(ctx->Eip);
+#endif
+
+        auto new_ip =
+            std::find_if(trap->ip_map.begin(), trap->ip_map.end(), [ip](const auto& pair) { return pair.first == ip; });
+
+        if (new_ip != trap->ip_map.end()) {
+            fix_ip(ctx, new_ip->first, new_ip->second);
         }
 
         return EXCEPTION_CONTINUE_EXECUTION;
@@ -270,7 +295,8 @@ void find_me() {
 
 static std::mutex virtual_protect_mutex;
 
-void trap_threads(uint8_t* from, uint8_t* to, size_t len, const std::function<void()>& run_fn) {
+void trap_threads(uint8_t* from, size_t from_size, uint8_t* to, size_t to_size,
+    const std::vector<std::pair<uint8_t*, uint8_t*>>& ip_map, const std::function<void()>& run_fn) {
     MEMORY_BASIC_INFORMATION find_me_mbi{};
     MEMORY_BASIC_INFORMATION from_mbi{};
     MEMORY_BASIC_INFORMATION to_mbi{};
@@ -291,7 +317,7 @@ void trap_threads(uint8_t* from, uint8_t* to, size_t len, const std::function<vo
 
     auto si = system_info();
     auto* from_page_start = align_down(from, si.page_size);
-    auto* from_page_end = align_up(from + len, si.page_size);
+    auto* from_page_end = align_up(from + from_size, si.page_size);
     auto* vp_start = reinterpret_cast<uint8_t*>(&VirtualProtect);
     auto* vp_end = vp_start + 0x20;
 
@@ -306,7 +332,7 @@ void trap_threads(uint8_t* from, uint8_t* to, size_t len, const std::function<vo
             TrapManager::instance = std::make_unique<TrapManager>();
         }
 
-        TrapManager::instance->add_trap(from, to, len);
+        TrapManager::instance->add_trap(from, from_size, to, to_size, ip_map);
     }
 
     // Make sure we aren't working on a different address in the same memory page on a different thread.
@@ -315,15 +341,16 @@ void trap_threads(uint8_t* from, uint8_t* to, size_t len, const std::function<vo
     DWORD from_protect;
     DWORD to_protect;
 
-    VirtualProtect(from, len, new_protect, &from_protect);
-    VirtualProtect(to, len, new_protect, &to_protect);
+    // Protect `to` first: a thread trapped in `from` is moved there, and has to wait until `run_fn` is done with it.
+    VirtualProtect(to, to_size, new_protect, &to_protect);
+    VirtualProtect(from, from_size, new_protect, &from_protect);
 
     if (run_fn) {
         run_fn();
     }
 
-    VirtualProtect(to, len, to_protect, &to_protect);
-    VirtualProtect(from, len, from_protect, &from_protect);
+    VirtualProtect(to, to_size, to_protect, &to_protect);
+    VirtualProtect(from, from_size, from_protect, &from_protect);
 }
 
 void fix_ip(ThreadContext thread_ctx, uint8_t* old_ip, uint8_t* new_ip) {

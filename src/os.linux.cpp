@@ -186,13 +186,13 @@ SystemInfo system_info() {
     return info;
 }
 
-void trap_threads([[maybe_unused]] uint8_t* from, [[maybe_unused]] uint8_t* to, [[maybe_unused]] size_t len,
-    const std::function<void()>& run_fn) {
-    auto from_protect = vm_protect(from, len, VM_ACCESS_RWX).value_or(0);
-    auto to_protect = vm_protect(to, len, VM_ACCESS_RWX).value_or(0);
+void trap_threads(uint8_t* from, size_t from_size, uint8_t* to, size_t to_size,
+    [[maybe_unused]] const std::vector<std::pair<uint8_t*, uint8_t*>>& ip_map, const std::function<void()>& run_fn) {
+    auto from_protect = vm_protect(from, from_size, VM_ACCESS_RWX).value_or(0);
+    auto to_protect = vm_protect(to, to_size, VM_ACCESS_RWX).value_or(0);
     run_fn();
-    vm_protect(to, len, to_protect);
-    vm_protect(from, len, from_protect);
+    vm_protect(to, to_size, to_protect);
+    vm_protect(from, from_size, from_protect);
 }
 
 void fix_ip([[maybe_unused]] ThreadContext ctx, [[maybe_unused]] uint8_t* old_ip, [[maybe_unused]] uint8_t* new_ip) {

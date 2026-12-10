@@ -5,6 +5,8 @@
 #include <cstdint>
 #include <expected>
 #include <functional>
+#include <utility>
+#include <vector>
 #else
 import std.compat;
 #endif
@@ -67,7 +69,10 @@ SystemInfo SAFETYHOOK_API system_info();
 
 using ThreadContext = void*;
 
-void SAFETYHOOK_API trap_threads(uint8_t* from, uint8_t* to, size_t len, const std::function<void()>& run_fn);
+/// @brief Runs `run_fn` while holding threads that execute in [from, from + from_size) or [to, to + to_size). A held
+/// thread in `from` is moved to the address `ip_map` gives for its IP.
+void SAFETYHOOK_API trap_threads(uint8_t* from, size_t from_size, uint8_t* to, size_t to_size,
+    const std::vector<std::pair<uint8_t*, uint8_t*>>& ip_map, const std::function<void()>& run_fn);
 
 /// @brief Will modify the context of a thread's IP to point to a new address if its IP is at the old address.
 /// @param ctx The thread context to modify.
