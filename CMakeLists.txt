@@ -6,6 +6,12 @@ endif()
 
 project(safetyhook LANGUAGES C CXX)
 
+# Static libraries need position independent code to be linked into a shared library (#116). Build safetyhook and the
+# Zydis it fetches that way, unless the project including safetyhook already set it.
+if(NOT DEFINED CMAKE_POSITION_INDEPENDENT_CODE)
+    set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+endif()
+
 option(SAFETYHOOK_BUILD_DOCS "Build documentation" OFF)
 option(SAFETYHOOK_BUILD_TEST "Build tests" OFF)
 option(SAFETYHOOK_BUILD_EXAMPLES "Build examples" OFF)
