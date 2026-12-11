@@ -104,4 +104,58 @@ TEST(InlineHookX64, FunctionWithNoNearbyMemoryIsHooked) {
     EXPECT_EQ(fn(4), 16);
 }
 
+TEST(InlineHookX64, FunctionCallingNextInstructionIsNotHooked) {
+    struct Hook {
+        static void fn() {}
+    };
+
+    // From the trampoline, the call would push a trampoline address. x86 pushes the original one with `push imm32`
+    // instead, which can't hold a 64-bit address, so here the hook fails.
+    Xbyak::CodeGenerator cg{};
+    Xbyak::Label next{};
+    cg.call(next);
+    cg.L(next);
+    cg.pop(rax);
+    cg.ret();
+    cg.nop(10, false);
+
+    EXPECT_FALSE(SafetyHookInline::create(cg.getCode<void (*)()>(), Hook::fn).has_value());
+}
+
+TEST(InlineHookX64, FunctionWithRipRelativeCallIsHooked) {
+    static SafetyHookInline* hook_ptr{};
+    SafetyHookInline hook;
+    hook_ptr = &hook;
+
+    struct Target {
+        static int fn() { return 42; }
+    };
+
+    struct Hook {
+        static int fn() { return hook_ptr->call<int>() + 1; }
+    };
+
+    // `call [rip + slot]` is how calls through the import table look. It has no immediate, unlike `call $+5`.
+    Xbyak::CodeGenerator cg{};
+    Xbyak::Label slot{};
+    cg.sub(rsp, 0x28);
+    cg.call(ptr[rip + slot]);
+    cg.add(rsp, 0x28);
+    cg.ret();
+    cg.L(slot);
+    cg.dq(reinterpret_cast<uint64_t>(&Target::fn));
+
+    const auto fn = cg.getCode<int (*)()>();
+
+    EXPECT_EQ(fn(), 42);
+
+    hook = safetyhook::create_inline(fn, Hook::fn);
+
+    EXPECT_EQ(fn(), 43);
+
+    hook.reset();
+
+    EXPECT_EQ(fn(), 42);
+}
+
 #endif

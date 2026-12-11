@@ -8,6 +8,14 @@
 #include <safetyhook.hpp>
 #include <xbyak/xbyak.h>
 
+// `SAFETYHOOK_FASTCALL`, except on Linux x86, where that's empty. Passing the first argument in `ECX` there too keeps
+// the instructions that read it short, so the instruction after them gets relocated as well.
+#if SAFETYHOOK_OS_LINUX && SAFETYHOOK_ARCH_X86_32
+#define TEST_FASTCALL __attribute__((fastcall))
+#else
+#define TEST_FASTCALL SAFETYHOOK_FASTCALL
+#endif
+
 using namespace std::literals;
 using namespace Xbyak::util;
 
@@ -258,7 +266,7 @@ TEST(InlineHook, FunctionWithShortConditionalBranchIsHooked) {
     hook_ptr = &hook;
 
     struct Hook {
-        static int SAFETYHOOK_FASTCALL fn(int x) { return hook_ptr->fastcall<int>(x) + 42; };
+        static int TEST_FASTCALL fn(int x) { return hook_ptr->original<int(TEST_FASTCALL*)(int)>()(x) + 42; };
     };
 
     Xbyak::CodeGenerator cg{};
@@ -271,17 +279,14 @@ TEST(InlineHook, FunctionWithShortConditionalBranchIsHooked) {
         cg.mov(eax, 1);
         cg.ret();
         cg.nop(10, false);
-        return cg.getCode<int(SAFETYHOOK_FASTCALL*)(int)>();
+        return cg.getCode<int(TEST_FASTCALL*)(int)>();
     };
 
-#if SAFETYHOOK_OS_WINDOWS
-    constexpr auto param = ecx;
-#elif SAFETYHOOK_OS_LINUX
-#if SAFETYHOOK_ARCH_X86_64
+    // With the argument in a register, `cmp param, 8` is 3 bytes, so the jcc after it is relocated too.
+#if SAFETYHOOK_OS_LINUX && SAFETYHOOK_ARCH_X86_64
     constexpr auto param = edi;
-#elif SAFETYHOOK_ARCH_X86_32
-    auto param = dword[esp + 4];
-#endif
+#else
+    constexpr auto param = ecx;
 #endif
 
     SCOPED_TRACE("JB");
@@ -683,7 +688,376 @@ TEST(InlineHook, FunctionWithShortConditionalBranchIsHooked) {
 
         cg.reset();
     }
+
+    SCOPED_TRACE("JZ with branch hint prefix");
+    {
+        cg.cmp(param, 8);
+        cg.db(0x3E);
+        cg.jz(label);
+        const auto fn = finalize();
+
+        EXPECT_EQ(fn(7), 0);
+        EXPECT_EQ(fn(8), 1);
+        EXPECT_EQ(fn(9), 0);
+
+        hook = safetyhook::create_inline(fn, Hook::fn);
+
+        EXPECT_EQ(fn(7), 42);
+        EXPECT_EQ(fn(8), 43);
+        EXPECT_EQ(fn(9), 42);
+
+        hook.reset();
+
+        EXPECT_EQ(fn(7), 0);
+        EXPECT_EQ(fn(8), 1);
+        EXPECT_EQ(fn(9), 0);
+
+        cg.reset();
+    }
+
+    SCOPED_TRACE("JZ with address-size prefix");
+    {
+        // `67` doesn't change a `jz`'s target, so the trampoline drops it.
+        cg.cmp(param, 8);
+        cg.db(0x67);
+        cg.jz(label);
+        const auto fn = finalize();
+
+        EXPECT_EQ(fn(7), 0);
+        EXPECT_EQ(fn(8), 1);
+        EXPECT_EQ(fn(9), 0);
+
+        hook = safetyhook::create_inline(fn, Hook::fn);
+
+        EXPECT_EQ(fn(7), 42);
+        EXPECT_EQ(fn(8), 43);
+        EXPECT_EQ(fn(9), 42);
+
+        hook.reset();
+
+        EXPECT_EQ(fn(7), 0);
+        EXPECT_EQ(fn(8), 1);
+        EXPECT_EQ(fn(9), 0);
+
+        cg.reset();
+    }
+
+    SCOPED_TRACE("LOOP");
+    {
+        cg.mov(ecx, param);
+        cg.loop(label);
+        const auto fn = finalize();
+
+        EXPECT_EQ(fn(1), 0);
+        EXPECT_EQ(fn(2), 1);
+
+        hook = safetyhook::create_inline(fn, Hook::fn);
+
+        EXPECT_EQ(fn(1), 42);
+        EXPECT_EQ(fn(2), 43);
+
+        hook.reset();
+
+        EXPECT_EQ(fn(1), 0);
+        EXPECT_EQ(fn(2), 1);
+
+        cg.reset();
+    }
 }
+
+TEST(InlineHook, FunctionWithAddressSizePrefixedJcxzIsHooked) {
+    static SafetyHookInline* hook_ptr{};
+    SafetyHookInline hook;
+    hook_ptr = &hook;
+
+    struct Hook {
+        static int SAFETYHOOK_FASTCALL fn(uintptr_t x) { return hook_ptr->fastcall<int>(x) + 42; };
+    };
+
+    Xbyak::CodeGenerator cg{};
+    Xbyak::Label label{};
+
+    // `67 E3` only tests the lower half of the count register. A count with just upper bits set is zero for it but not
+    // for `E3`, so this fails if the prefix gets lost.
+#if SAFETYHOOK_ARCH_X86_64
+#if SAFETYHOOK_OS_WINDOWS
+    cg.mov(rcx, rcx);
+#elif SAFETYHOOK_OS_LINUX
+    cg.mov(rcx, rdi);
+#endif
+    cg.jecxz(label);
+    constexpr uintptr_t upper_bits_only = 1ull << 32;
+#elif SAFETYHOOK_ARCH_X86_32
+#if SAFETYHOOK_OS_WINDOWS
+    cg.mov(ecx, ecx);
+#elif SAFETYHOOK_OS_LINUX
+    cg.mov(ecx, dword[esp + 4]);
+#endif
+    cg.jcxz(label);
+    constexpr uintptr_t upper_bits_only = 1u << 16;
+#endif
+    cg.mov(eax, 0);
+    cg.ret();
+    cg.nop(10, false);
+    cg.L(label);
+    cg.mov(eax, 1);
+    cg.ret();
+    cg.nop(10, false);
+
+    const auto fn = cg.getCode<int(SAFETYHOOK_FASTCALL*)(uintptr_t)>();
+
+    EXPECT_EQ(fn(0), 1);
+    EXPECT_EQ(fn(upper_bits_only), 1);
+    EXPECT_EQ(fn(1), 0);
+
+    hook = safetyhook::create_inline(fn, Hook::fn);
+
+    EXPECT_EQ(fn(0), 43);
+    EXPECT_EQ(fn(upper_bits_only), 43);
+    EXPECT_EQ(fn(1), 42);
+
+    hook.reset();
+
+    EXPECT_EQ(fn(0), 1);
+    EXPECT_EQ(fn(upper_bits_only), 1);
+    EXPECT_EQ(fn(1), 0);
+}
+
+TEST(InlineHook, FunctionWithUnrelocatableShortBranchIsNotHooked) {
+    struct Hook {
+        static void fn() {}
+    };
+
+    Xbyak::CodeGenerator cg{};
+
+    SCOPED_TRACE("Operand size prefix");
+    {
+        // `66` truncates the target to 16 bits (in 32-bit mode, and on AMD in 64-bit mode).
+        Xbyak::Label label{};
+        cg.db(0x66);
+        cg.jz(label);
+        cg.nop(10, false);
+        cg.L(label);
+        cg.ret();
+
+        EXPECT_FALSE(SafetyHookInline::create(cg.getCode<void (*)()>(), Hook::fn).has_value());
+
+        cg.reset();
+    }
+
+    SCOPED_TRACE("Target in the middle of a relocated instruction");
+    {
+        cg.db(0xEB); // `jmp short +1`, into the imm32 of the mov below.
+        cg.db(0x01);
+        cg.mov(eax, 0);
+        cg.ret();
+
+        EXPECT_FALSE(SafetyHookInline::create(cg.getCode<void (*)()>(), Hook::fn).has_value());
+
+        cg.reset();
+    }
+}
+
+#if SAFETYHOOK_ARCH_X86_32
+TEST(InlineHook, FunctionWithPcThunkCallIsHooked) {
+    static SafetyHookInline* hook_ptr{};
+
+    struct Hook {
+        static uintptr_t fn() { return hook_ptr->call<uintptr_t>() + 1; }
+    };
+
+    for (auto prefixed : {false, true}) {
+        for (auto reg : {eax, ecx}) {
+            SCOPED_TRACE(std::string{prefixed ? "3E CALL, " : "CALL, "} + reg.toString());
+
+            SafetyHookInline hook;
+            hook_ptr = &hook;
+            Xbyak::CodeGenerator cg{};
+            Xbyak::Label thunk{};
+
+            if (prefixed) {
+                cg.db(0x3E); // `DS` segment prefix, which `call` ignores.
+            }
+
+            cg.call(thunk);
+            auto pc_offset = cg.getSize();
+            cg.mov(eax, reg);
+            cg.ret();
+            cg.nop(10, false);
+            cg.L(thunk);
+            cg.mov(reg, ptr[esp]);
+            cg.ret();
+
+            const auto fn = cg.getCode<uintptr_t (*)()>();
+            auto pc = reinterpret_cast<uintptr_t>(fn) + pc_offset;
+
+            EXPECT_EQ(fn(), pc);
+
+            hook = safetyhook::create_inline(fn, Hook::fn);
+
+            EXPECT_EQ(fn(), pc + 1);
+
+            hook.reset();
+
+            EXPECT_EQ(fn(), pc);
+        }
+    }
+}
+
+TEST(InlineHook, FunctionCallingNextInstructionIsHooked) {
+    static SafetyHookInline* hook_ptr{};
+
+    struct Hook {
+        static uintptr_t fn() { return hook_ptr->call<uintptr_t>() + 1; }
+    };
+
+    // `call $+5; pop eax` is how clang gets EIP in 32-bit PIC code, at the start of the function or after setting up a
+    // frame. The value popped has to be the original address, not one in the trampoline.
+    for (auto frame : {false, true}) {
+        for (auto prefixed : {false, true}) {
+            SCOPED_TRACE(std::string{frame ? "Frame, " : "No frame, "} + (prefixed ? "3E CALL" : "CALL"));
+
+            SafetyHookInline hook;
+            hook_ptr = &hook;
+            Xbyak::CodeGenerator cg{};
+            Xbyak::Label next{};
+
+            if (frame) {
+                cg.push(ebp);
+                cg.mov(ebp, esp);
+            }
+
+            if (prefixed) {
+                cg.db(0x3E); // `DS` segment prefix, which `call` ignores.
+            }
+
+            cg.call(next);
+            cg.L(next);
+            auto pc_offset = cg.getSize();
+            cg.pop(eax);
+
+            if (frame) {
+                cg.pop(ebp);
+            }
+
+            cg.ret();
+            cg.nop(10, false);
+
+            const auto fn = cg.getCode<uintptr_t (*)()>();
+            auto pc = reinterpret_cast<uintptr_t>(fn) + pc_offset;
+
+            EXPECT_EQ(fn(), pc);
+
+            hook = safetyhook::create_inline(fn, Hook::fn);
+
+            EXPECT_EQ(fn(), pc + 1);
+
+            hook.reset();
+
+            EXPECT_EQ(fn(), pc);
+        }
+    }
+}
+
+TEST(InlineHook, FunctionWithCallReadingReturnAddressIsHooked) {
+    static SafetyHookInline* hook_ptr{};
+    SafetyHookInline hook;
+    hook_ptr = &hook;
+
+    struct Hook {
+        static uintptr_t fn() { return hook_ptr->call<uintptr_t>() + 1; }
+    };
+
+    // Any callee can read its return address, not just a GCC PC thunk (`mov eax, [esp]; ret`).
+    Xbyak::CodeGenerator cg{};
+    Xbyak::Label callee{};
+
+    cg.call(callee);
+    auto pc_offset = cg.getSize();
+    cg.ret();
+    cg.nop(10, false);
+    cg.L(callee);
+    cg.mov(eax, ptr[esp]);
+    cg.nop();
+    cg.ret();
+
+    const auto fn = cg.getCode<uintptr_t (*)()>();
+    auto pc = reinterpret_cast<uintptr_t>(fn) + pc_offset;
+
+    EXPECT_EQ(fn(), pc);
+
+    hook = safetyhook::create_inline(fn, Hook::fn);
+
+    EXPECT_EQ(fn(), pc + 1);
+
+    hook.reset();
+
+    EXPECT_EQ(fn(), pc);
+}
+
+TEST(InlineHook, CallFromTrampolineSurvivesUnhook) {
+    static SafetyHookInline* hook_ptr{};
+    std::atomic<int> entered{};
+    std::atomic<int> release{};
+
+    struct Hook {
+        // `unsafe_call` doesn't hold the hook's mutex, which `reset` needs while this call is still running.
+        static int fn() { return hook_ptr->unsafe_call<int>() + 1; }
+        static void other() {}
+    };
+
+    Xbyak::CodeGenerator cg{};
+    Xbyak::Label callee{};
+    Xbyak::Label spin{};
+
+    // fn: call callee; ret
+    cg.call(callee);
+    cg.ret();
+    cg.nop(10, false);
+
+    // callee: entered = 1; wait for release; return 42
+    cg.L(callee);
+    cg.mov(dword[&entered], 1);
+    cg.L(spin);
+    cg.pause();
+    cg.cmp(dword[&release], 0);
+    cg.je(spin);
+    cg.mov(eax, 42);
+    cg.ret();
+    cg.nop(10, false);
+
+    // other: its trampoline jumps back to `mov eax, 1234; ret`.
+    auto other = const_cast<uint8_t*>(cg.getCurr());
+    cg.nop(5, false);
+    cg.mov(eax, 1234);
+    cg.ret();
+
+    const auto fn = cg.getCode<int (*)()>();
+    auto allocator = safetyhook::Allocator::create();
+    auto hook = SafetyHookInline::create(allocator, fn, Hook::fn);
+    ASSERT_TRUE(hook.has_value());
+    hook_ptr = &*hook;
+    auto trampoline = hook->trampoline().address();
+
+    // Remove the hook while the callee runs, and hook `other` so its trampoline reuses the freed memory. The callee has
+    // to return to the original function, not to where its trampoline used to be.
+    int result{};
+    std::thread thread{[&result, fn] { result = fn(); }};
+
+    while (entered == 0) {
+        std::this_thread::yield();
+    }
+
+    hook->reset();
+    auto other_hook = SafetyHookInline::create(allocator, other, Hook::other);
+    release = 1;
+    thread.join();
+
+    ASSERT_TRUE(other_hook.has_value());
+    EXPECT_EQ(other_hook->trampoline().address(), trampoline);
+    EXPECT_EQ(result, 43);
+}
+#endif
 
 TEST(InlineHook, FunctionWithShortJumpInsideTrampoline) {
     Xbyak::CodeGenerator cg{};
@@ -714,6 +1088,49 @@ TEST(InlineHook, FunctionWithShortJumpInsideTrampoline) {
     hook.reset();
 
     EXPECT_EQ(fn(), 42);
+}
+
+TEST(InlineHook, FunctionWithBackwardJumpInsideTrampoline) {
+    static SafetyHookInline* hook_ptr{};
+
+    struct Hook {
+        static int TEST_FASTCALL fn(int x) { return hook_ptr->original<int(TEST_FASTCALL*)(int)>()(x) + 1; }
+    };
+
+#if SAFETYHOOK_OS_LINUX && SAFETYHOOK_ARCH_X86_64
+    constexpr auto param = edi;
+#else
+    constexpr auto param = ecx;
+#endif
+
+    for (auto type : {Xbyak::CodeGenerator::T_SHORT, Xbyak::CodeGenerator::T_NEAR}) {
+        SCOPED_TRACE(type == Xbyak::CodeGenerator::T_SHORT ? "Short" : "Near");
+
+        SafetyHookInline hook;
+        hook_ptr = &hook;
+        Xbyak::CodeGenerator cg{};
+        Xbyak::Label top{};
+
+        // Count param down to 0, looping back to the first instruction.
+        cg.L(top);
+        cg.dec(param);
+        cg.jnz(top, type);
+        cg.mov(eax, 42);
+        cg.ret();
+        cg.nop(10, false);
+
+        const auto fn = cg.getCode<int(TEST_FASTCALL*)(int)>();
+
+        EXPECT_EQ(fn(3), 42);
+
+        hook = safetyhook::create_inline(fn, Hook::fn);
+
+        EXPECT_EQ(fn(3), 43);
+
+        hook.reset();
+
+        EXPECT_EQ(fn(3), 42);
+    }
 }
 
 TEST(InlineHook, FunctionHookCanBeEnableAndDisabled) {
