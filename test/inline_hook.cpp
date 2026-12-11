@@ -231,10 +231,7 @@ TEST(InlineHook, ActiveFunctionIsHookedAndUnhooked) {
     EXPECT_GT(count.load(std::memory_order_relaxed), 0);
 }
 
-// Calls `entry(arg)` on another thread while the pages of `from` and `to` can't be executed, so the call faults like a
-// thread that is in the patched bytes while a hook is enabled or disabled. Returns where it faults next outside
-// `from`'s page, which is where a trap moved it, or null if it's still there after half a second.
-static uint8_t* where_trap_moves(uint8_t* from, uint8_t* to, uint8_t* entry, uintptr_t arg) {
+static uint8_t* where_trap_moves_while_patching(uint8_t* from, uint8_t* to, uint8_t* entry, uintptr_t arg) {
     static uintptr_t from_page{};
     static std::atomic<uint8_t*> moved_to{};
     from_page = reinterpret_cast<uintptr_t>(from) & ~uintptr_t{0xFFF};
@@ -274,6 +271,21 @@ static uint8_t* where_trap_moves(uint8_t* from, uint8_t* to, uint8_t* entry, uin
     VirtualProtect(to, 1, to_protect, &to_protect);
     thread.join();
     RemoveVectoredExceptionHandler(handler);
+
+    return result;
+}
+
+// Calls `entry(arg)` on another thread while the pages of `from` and `to` can't be executed, so the call faults like a
+// thread that is in the patched bytes while a hook is enabled or disabled. Returns where it faults next outside
+// `from`'s page, which is where a trap moved it, or null if it's still there after half a second.
+static uint8_t* where_trap_moves(uint8_t* from, uint8_t* to, uint8_t* entry, uintptr_t arg) {
+    // While nothing is being patched, the trap handler passes on faults on pages that can't run. So this runs inside a
+    // `trap_threads` call on an unrelated page.
+    static auto* unrelated = safetyhook::vm_allocate(nullptr, 0x1000, safetyhook::VM_ACCESS_RWX).value();
+    uint8_t* result{};
+    auto patched = safetyhook::trap_threads(unrelated, 1, unrelated + 0x800, 1, {},
+        [&] { result = where_trap_moves_while_patching(from, to, entry, arg); });
+    EXPECT_TRUE(patched.has_value());
 
     return result;
 }
@@ -390,6 +402,97 @@ TEST(InlineHook, WriteFaultOnHookedCodeIsPassedOn) {
     RemoveVectoredExceptionHandler(handler);
 
     EXPECT_EQ(seen, 1);
+}
+
+TEST(InlineHook, ExecuteFaultOnOldTrapPageIsPassedOnIfThePageCantRun) {
+    struct Hook {
+        static int fn() { return 2; }
+    };
+
+    static uint8_t* address{};
+    static auto seen = 0;
+    seen = 0;
+
+    // `mov eax, 1; ret`
+    auto* page = static_cast<uint8_t*>(VirtualAlloc(nullptr, 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
+    ASSERT_NE(page, nullptr);
+    std::fill_n(page, 0x1000, static_cast<uint8_t>(0x90));
+    page[0] = 0xB8;
+    page[1] = 0x01;
+    page[2] = 0x00;
+    page[3] = 0x00;
+    page[4] = 0x00;
+    page[5] = 0xC3;
+    address = page + 0x100;
+
+    // Hooking and unhooking leaves traps on the page.
+    {
+        auto hook = SafetyHookInline::create(page, Hook::fn);
+        ASSERT_TRUE(hook.has_value());
+    }
+
+    // Added last, so it only sees a fault if the trap handler passes it on.
+    struct Handler {
+        static LONG CALLBACK fn(PEXCEPTION_POINTERS exp) {
+            auto* record = exp->ExceptionRecord;
+
+            if (record->ExceptionCode != EXCEPTION_ACCESS_VIOLATION ||
+                record->ExceptionInformation[1] != reinterpret_cast<ULONG_PTR>(address)) {
+                return EXCEPTION_CONTINUE_SEARCH;
+            }
+
+            ++seen;
+            return EXCEPTION_CONTINUE_EXECUTION;
+        }
+    };
+
+    auto handler = AddVectoredExceptionHandler(0, Handler::fn);
+    ASSERT_NE(handler, nullptr);
+    ULONG_PTR info[]{EXCEPTION_EXECUTE_FAULT, reinterpret_cast<ULONG_PTR>(address)};
+
+    // The page is reused as data, and a stray call jumps into it. Resuming would fault forever, so it's passed on.
+    DWORD protect{};
+    VirtualProtect(page, 0x1000, PAGE_READWRITE, &protect);
+    RaiseException(EXCEPTION_ACCESS_VIOLATION, 0, 2, info);
+    EXPECT_EQ(seen, 1);
+
+    // A fault that's handled late, once the page can run again, is still resumed.
+    VirtualProtect(page, 0x1000, PAGE_EXECUTE_READWRITE, &protect);
+    RaiseException(EXCEPTION_ACCESS_VIOLATION, 0, 2, info);
+    EXPECT_EQ(seen, 1);
+
+    RemoveVectoredExceptionHandler(handler);
+    VirtualFree(page, 0, MEM_RELEASE);
+}
+
+TEST(InlineHook, VirtualProtectIsHookedAndUnhooked) {
+    static SafetyHookInline* hook_ptr{};
+    static auto calls = 0;
+    SafetyHookInline hook;
+    hook_ptr = &hook;
+    calls = 0;
+
+    struct Hook {
+        static BOOL WINAPI fn(LPVOID address, SIZE_T size, DWORD protect, PDWORD old_protect) {
+            ++calls;
+            return hook_ptr->stdcall<BOOL>(address, size, protect, old_protect);
+        }
+    };
+
+    // safetyhook calls `VirtualProtect` itself while it patches, so its page has to stay executable both when hooking
+    // and when unhooking.
+    hook = safetyhook::create_inline(reinterpret_cast<void*>(&VirtualProtect), Hook::fn);
+    ASSERT_TRUE(hook);
+
+    DWORD protect{};
+    EXPECT_NE(VirtualProtect(&protect, sizeof(protect), PAGE_READWRITE, &protect), FALSE);
+    EXPECT_GT(calls, 0);
+
+    hook.reset();
+    calls = 0;
+
+    EXPECT_NE(VirtualProtect(&protect, sizeof(protect), PAGE_READWRITE, &protect), FALSE);
+    EXPECT_EQ(calls, 0);
 }
 #endif
 

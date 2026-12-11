@@ -174,6 +174,8 @@ public:
     static std::mutex mutex;
     static std::unique_ptr<TrapManager> instance;
     static bool is_destructed;
+    // How many `trap_threads` calls have pages protected right now.
+    static int patching;
 
     TrapManager() { m_trap_veh = AddVectoredExceptionHandler(1, trap_handler); }
     ~TrapManager() {
@@ -257,6 +259,14 @@ private:
 
         std::scoped_lock lock{mutex};
         auto* faulting_address = reinterpret_cast<uint8_t*>(exp->ExceptionRecord->ExceptionInformation[1]);
+
+        // A fault on a trapped page is expected while it's being patched, or when it's handled late and the page can
+        // run again. Otherwise, the page lost execute access for a real reason (e.g. it was freed and reused), and
+        // resuming would fault forever, so the fault is passed on.
+        if (patching == 0 && !can_execute(faulting_address)) {
+            return EXCEPTION_CONTINUE_SEARCH;
+        }
+
         auto* trap = instance->find_trap(faulting_address);
 
         if (trap == nullptr) {
@@ -286,11 +296,23 @@ private:
 
         return EXCEPTION_CONTINUE_EXECUTION;
     }
+
+    static bool can_execute(uint8_t* address) {
+        MEMORY_BASIC_INFORMATION mbi{};
+
+        if (VirtualQuery(address, &mbi, sizeof(mbi)) == 0 || mbi.State != MEM_COMMIT) {
+            return false;
+        }
+
+        return (mbi.Protect & (PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)) !=
+               0;
+    }
 };
 
 std::mutex TrapManager::mutex;
 std::unique_ptr<TrapManager> TrapManager::instance;
 bool TrapManager::is_destructed = false;
+int TrapManager::patching = 0;
 
 void find_me() {
 }
@@ -318,17 +340,26 @@ std::expected<void, OsError> trap_threads(uint8_t* from, size_t from_size, uint8
         new_protect = PAGE_EXECUTE_READWRITE;
     }
 
+    // `VirtualProtect` is called while the pages are protected, so the pages it's on have to stay executable. When it's
+    // the hooked function, it's in `from` while hooking and in `to` while unhooking.
     auto si = system_info();
-    auto* from_page_start = align_down(from, si.page_size);
-    auto* from_page_end = align_up(from + from_size, si.page_size);
     auto* vp_start = reinterpret_cast<uint8_t*>(&VirtualProtect);
     auto* vp_end = vp_start + 0x20;
+    auto overlaps_vp = [&](uint8_t* address, size_t size) {
+        return align_down(address, si.page_size) < vp_end && vp_start < align_up(address + size, si.page_size);
+    };
 
-    if (!(from_page_end < vp_start || vp_end < from_page_start)) {
+    if (overlaps_vp(from, from_size) || overlaps_vp(to, to_size)) {
         new_protect = PAGE_EXECUTE_READWRITE;
     }
 
-    if (!TrapManager::is_destructed) {
+    auto trapping = !TrapManager::is_destructed;
+
+    if (!trapping) {
+        // The trap handler is gone (e.g. a module is unloading and its hooks are destroyed after safetyhook's statics),
+        // so a thread that faults here would crash. Keep the pages executable instead, like on Linux.
+        new_protect = PAGE_EXECUTE_READWRITE;
+    } else {
         std::scoped_lock lock{TrapManager::mutex};
 
         if (TrapManager::instance == nullptr) {
@@ -336,7 +367,16 @@ std::expected<void, OsError> trap_threads(uint8_t* from, size_t from_size, uint8
         }
 
         TrapManager::instance->add_trap(from, from_size, to, to_size, ip_map);
+        ++TrapManager::patching;
     }
+
+    // Call this once the protections are restored.
+    auto stop_patching = [trapping] {
+        if (trapping) {
+            std::scoped_lock lock{TrapManager::mutex};
+            --TrapManager::patching;
+        }
+    };
 
     // Make sure we aren't working on a different address in the same memory page on a different thread.
     std::scoped_lock vp_lock{virtual_protect_mutex};
@@ -345,6 +385,7 @@ std::expected<void, OsError> trap_threads(uint8_t* from, size_t from_size, uint8
     auto to_protect = vm_protect(to, to_size, new_protect);
 
     if (!to_protect) {
+        stop_patching();
         return std::unexpected{to_protect.error()};
     }
 
@@ -352,6 +393,7 @@ std::expected<void, OsError> trap_threads(uint8_t* from, size_t from_size, uint8
 
     if (!from_protect) {
         [[maybe_unused]] auto restored_to = vm_protect(to, to_size, *to_protect);
+        stop_patching();
         return std::unexpected{from_protect.error()};
     }
 
@@ -361,6 +403,7 @@ std::expected<void, OsError> trap_threads(uint8_t* from, size_t from_size, uint8
 
     [[maybe_unused]] auto restored_to = vm_protect(to, to_size, *to_protect);
     [[maybe_unused]] auto restored_from = vm_protect(from, from_size, *from_protect);
+    stop_patching();
 
     return {};
 }
