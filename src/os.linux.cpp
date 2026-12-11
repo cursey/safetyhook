@@ -186,13 +186,26 @@ SystemInfo system_info() {
     return info;
 }
 
-void trap_threads(uint8_t* from, size_t from_size, uint8_t* to, size_t to_size,
+std::expected<void, OsError> trap_threads(uint8_t* from, size_t from_size, uint8_t* to, size_t to_size,
     [[maybe_unused]] const std::vector<std::pair<uint8_t*, uint8_t*>>& ip_map, const std::function<void()>& run_fn) {
-    auto from_protect = vm_protect(from, from_size, VM_ACCESS_RWX).value_or(0);
-    auto to_protect = vm_protect(to, to_size, VM_ACCESS_RWX).value_or(0);
+    auto from_protect = vm_protect(from, from_size, VM_ACCESS_RWX);
+
+    if (!from_protect) {
+        return std::unexpected{from_protect.error()};
+    }
+
+    auto to_protect = vm_protect(to, to_size, VM_ACCESS_RWX);
+
+    if (!to_protect) {
+        [[maybe_unused]] auto restored_from = vm_protect(from, from_size, *from_protect);
+        return std::unexpected{to_protect.error()};
+    }
+
     run_fn();
-    vm_protect(to, to_size, to_protect);
-    vm_protect(from, from_size, from_protect);
+    [[maybe_unused]] auto restored_to = vm_protect(to, to_size, *to_protect);
+    [[maybe_unused]] auto restored_from = vm_protect(from, from_size, *from_protect);
+
+    return {};
 }
 
 void fix_ip([[maybe_unused]] ThreadContext ctx, [[maybe_unused]] uint8_t* old_ip, [[maybe_unused]] uint8_t* new_ip) {

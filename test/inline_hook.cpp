@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <string>
@@ -391,6 +392,44 @@ TEST(InlineHook, WriteFaultOnHookedCodeIsPassedOn) {
     EXPECT_EQ(seen, 1);
 }
 #endif
+
+TEST(InlineHook, HookOnFreedMemoryFailsToEnableAndDisable) {
+    struct Hook {
+        static int fn() { return 2; }
+    };
+
+    // The target is freed after the hook is created, like a module that was unloaded. Enabling or disabling the hook
+    // can't write to it, so it has to fail instead of crashing.
+    auto page_size = safetyhook::system_info().page_size;
+
+    for (auto enabled : {false, true}) {
+        SCOPED_TRACE(enabled ? "Disable" : "Enable");
+
+        auto page = safetyhook::vm_allocate(nullptr, page_size, safetyhook::VM_ACCESS_RWX);
+        ASSERT_TRUE(page.has_value());
+
+        // `mov eax, 1; ret`
+        std::fill_n(*page, page_size, static_cast<uint8_t>(0x90));
+        (*page)[0] = 0xB8;
+        (*page)[1] = 0x01;
+        (*page)[2] = 0x00;
+        (*page)[3] = 0x00;
+        (*page)[4] = 0x00;
+        (*page)[5] = 0xC3;
+
+        auto flags = enabled ? SafetyHookInline::Default : SafetyHookInline::StartDisabled;
+        auto hook = SafetyHookInline::create(*page, Hook::fn, flags);
+        ASSERT_TRUE(hook.has_value());
+
+        safetyhook::vm_free(*page, page_size);
+
+        auto result = enabled ? hook->disable() : hook->enable();
+
+        ASSERT_FALSE(result.has_value());
+        EXPECT_EQ(result.error().type, SafetyHookInline::Error::FAILED_TO_UNPROTECT);
+        EXPECT_EQ(hook->enabled(), enabled);
+    }
+}
 
 TEST(InlineHook, FunctionWithShortUnconditionalBranchIsHooked) {
     static SafetyHookInline* hook_ptr{};

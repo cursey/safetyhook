@@ -532,8 +532,11 @@ std::expected<void, InlineHook::Error> InlineHook::enable() {
 #endif
     };
 
-    trap_threads(
-        m_target, m_original_bytes.size(), m_trampoline.data(), m_trampoline_size, m_ips_to_trampoline, emit_jmp);
+    if (auto result = trap_threads(
+            m_target, m_original_bytes.size(), m_trampoline.data(), m_trampoline_size, m_ips_to_trampoline, emit_jmp);
+        !result) {
+        return std::unexpected{Error::failed_to_unprotect(m_target)};
+    }
 
     if (error) {
         return std::unexpected{*error};
@@ -551,8 +554,11 @@ std::expected<void, InlineHook::Error> InlineHook::disable() {
         return {};
     }
 
-    trap_threads(m_trampoline.data(), m_trampoline_size, m_target, m_original_bytes.size(), m_ips_to_original,
-        [this] { std::copy(m_original_bytes.begin(), m_original_bytes.end(), m_target); });
+    if (auto result = trap_threads(m_trampoline.data(), m_trampoline_size, m_target, m_original_bytes.size(),
+            m_ips_to_original, [this] { std::copy(m_original_bytes.begin(), m_original_bytes.end(), m_target); });
+        !result) {
+        return std::unexpected{Error::failed_to_unprotect(m_target)};
+    }
 
     m_enabled = false;
 

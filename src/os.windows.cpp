@@ -297,18 +297,19 @@ void find_me() {
 
 static std::mutex virtual_protect_mutex;
 
-void trap_threads(uint8_t* from, size_t from_size, uint8_t* to, size_t to_size,
+std::expected<void, OsError> trap_threads(uint8_t* from, size_t from_size, uint8_t* to, size_t to_size,
     const std::vector<std::pair<uint8_t*, uint8_t*>>& ip_map, const std::function<void()>& run_fn) {
     MEMORY_BASIC_INFORMATION find_me_mbi{};
     MEMORY_BASIC_INFORMATION from_mbi{};
     MEMORY_BASIC_INFORMATION to_mbi{};
 
     VirtualQuery(reinterpret_cast<void*>(find_me), &find_me_mbi, sizeof(find_me_mbi));
-    VirtualQuery(from, &from_mbi, sizeof(from_mbi));
-    VirtualQuery(to, &to_mbi, sizeof(to_mbi));
 
-    if (to_mbi.State != MEM_COMMIT) {
-        return;
+    // Either range can be freed (e.g. a module that was unloaded), and then `run_fn` can't write to it. It's checked
+    // before the trap is added, so nothing changes if it fails.
+    if (VirtualQuery(from, &from_mbi, sizeof(from_mbi)) == 0 || VirtualQuery(to, &to_mbi, sizeof(to_mbi)) == 0 ||
+        from_mbi.State != MEM_COMMIT || to_mbi.State != MEM_COMMIT) {
+        return std::unexpected{OsError::FAILED_TO_QUERY};
     }
 
     auto new_protect = PAGE_READWRITE;
@@ -340,19 +341,28 @@ void trap_threads(uint8_t* from, size_t from_size, uint8_t* to, size_t to_size,
     // Make sure we aren't working on a different address in the same memory page on a different thread.
     std::scoped_lock vp_lock{virtual_protect_mutex};
 
-    DWORD from_protect;
-    DWORD to_protect;
-
     // Protect `to` first: a thread trapped in `from` is moved there, and has to wait until `run_fn` is done with it.
-    VirtualProtect(to, to_size, new_protect, &to_protect);
-    VirtualProtect(from, from_size, new_protect, &from_protect);
+    auto to_protect = vm_protect(to, to_size, new_protect);
+
+    if (!to_protect) {
+        return std::unexpected{to_protect.error()};
+    }
+
+    auto from_protect = vm_protect(from, from_size, new_protect);
+
+    if (!from_protect) {
+        [[maybe_unused]] auto restored_to = vm_protect(to, to_size, *to_protect);
+        return std::unexpected{from_protect.error()};
+    }
 
     if (run_fn) {
         run_fn();
     }
 
-    VirtualProtect(to, to_size, to_protect, &to_protect);
-    VirtualProtect(from, from_size, from_protect, &from_protect);
+    [[maybe_unused]] auto restored_to = vm_protect(to, to_size, *to_protect);
+    [[maybe_unused]] auto restored_from = vm_protect(from, from_size, *from_protect);
+
+    return {};
 }
 
 void fix_ip(ThreadContext thread_ctx, uint8_t* old_ip, uint8_t* new_ip) {
