@@ -309,7 +309,12 @@ std::expected<void, InlineHook::Error> InlineHook::e9_hook(const std::shared_ptr
             return std::unexpected{Error::failed_to_decode_instruction(ip)};
         }
 
-        m_ips_to_trampoline.emplace_back(ip, tramp_ip);
+        // A thread at the start isn't moved: it waits, then runs the new jmp into the hook. Sending it to the
+        // trampoline would skip the hook whenever the page is patched while the hook is enabled.
+        if (ip != m_target) {
+            m_ips_to_trampoline.emplace_back(ip, tramp_ip);
+        }
+
         m_ips_to_original.emplace_back(tramp_ip, ip);
 
         const auto is_relative = (ix.attributes & ZYDIS_ATTRIB_IS_RELATIVE) != 0;
@@ -475,9 +480,13 @@ std::expected<void, InlineHook::Error> InlineHook::ff_hook(const std::shared_ptr
 
     std::copy(m_original_bytes.begin(), m_original_bytes.end(), m_trampoline.data());
 
-    // The instructions are copied as is, so they keep their offsets.
+    // The instructions are copied as is, so they keep their offsets. Like in `e9_hook`, a thread at the start isn't
+    // moved.
     for (auto offset : instruction_offsets) {
-        m_ips_to_trampoline.emplace_back(m_target + offset, m_trampoline.data() + offset);
+        if (offset != 0) {
+            m_ips_to_trampoline.emplace_back(m_target + offset, m_trampoline.data() + offset);
+        }
+
         m_ips_to_original.emplace_back(m_trampoline.data() + offset, m_target + offset);
     }
 

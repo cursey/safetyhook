@@ -201,11 +201,17 @@ std::expected<void, OsError> trap_threads(uint8_t* from, size_t from_size, uint8
         return std::unexpected{to_protect.error()};
     }
 
-    run_fn();
+    if (run_fn) {
+        run_fn();
+    }
+
     [[maybe_unused]] auto restored_to = vm_protect(to, to_size, *to_protect);
     [[maybe_unused]] auto restored_from = vm_protect(from, from_size, *from_protect);
 
     return {};
+}
+
+void forget_traps([[maybe_unused]] uint8_t* address, [[maybe_unused]] size_t size) {
 }
 
 void fix_ip([[maybe_unused]] ThreadContext ctx, [[maybe_unused]] uint8_t* old_ip, [[maybe_unused]] uint8_t* new_ip) {

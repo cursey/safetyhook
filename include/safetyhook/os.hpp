@@ -78,6 +78,10 @@ using ThreadContext = void*;
 std::expected<void, OsError> SAFETYHOOK_API trap_threads(uint8_t* from, size_t from_size, uint8_t* to, size_t to_size,
     const std::vector<std::pair<uint8_t*, uint8_t*>>& ip_map, const std::function<void()>& run_fn);
 
+/// @brief Forgets the traps for code in [address, address + size), because that memory now holds something else. Their
+/// pages stay trapped, so a fault there that's handled late is still resumed.
+void SAFETYHOOK_API forget_traps(uint8_t* address, size_t size);
+
 /// @brief Will modify the context of a thread's IP to point to a new address if its IP is at the old address.
 /// @param ctx The thread context to modify.
 /// @param old_ip The old IP address.

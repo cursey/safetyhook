@@ -32,6 +32,7 @@ export {
 
     // os.hpp
     using safetyhook::fix_ip;
+    using safetyhook::forget_traps;
     using safetyhook::OsError;
     using safetyhook::system_info;
     using safetyhook::SystemInfo;

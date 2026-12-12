@@ -360,8 +360,8 @@ private:
     Allocation m_trampoline{};
     std::vector<uint8_t> m_original_bytes{};
     uintptr_t m_trampoline_size{};
-    // Where `trap_threads` moves threads: each copied instruction to its copy when enabling, and back when disabling.
-    // The way back also covers the jumps `e9_hook` adds after some instructions.
+    // Where `trap_threads` moves threads: each copied instruction (except the first, where the new jmp starts) to its
+    // copy when enabling, and back when disabling. The way back also covers the jumps `e9_hook` adds.
     std::vector<std::pair<uint8_t*, uint8_t*>> m_ips_to_trampoline{};
     std::vector<std::pair<uint8_t*, uint8_t*>> m_ips_to_original{};
     std::recursive_mutex m_mutex{};
