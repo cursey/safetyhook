@@ -272,6 +272,46 @@ TEST(InlineHook, HooksFollowTargetCodeChangedWhileDisabled) {
     EXPECT_EQ(fn(), 3);
 }
 
+TEST(InlineHook, ReplacedRelocationIsKeptForCallsStillRunningIt) {
+    struct Hook {
+        static int fn() { return 0; }
+    };
+
+    Xbyak::CodeGenerator cg{};
+    cg.mov(eax, 1);
+    cg.ret();
+    cg.nop(10, false);
+    const auto other_offset = cg.getSize();
+    cg.mov(eax, 7);
+    cg.ret();
+
+    auto* fn = const_cast<uint8_t*>(cg.getCode());
+    auto* other = fn + other_offset;
+    auto* immediate = fn + 1; // mov eax, imm32
+    auto allocator = safetyhook::Allocator::create();
+
+    auto a = SafetyHookInline::create(allocator, fn, Hook::fn, SafetyHookInline::StartDisabled);
+    auto b = SafetyHookInline::create(allocator, fn, Hook::fn, SafetyHookInline::StartDisabled);
+    ASSERT_TRUE(a.has_value());
+    ASSERT_TRUE(b.has_value());
+
+    // a's trampoline is the relocated code. It stays behind for b when a is removed.
+    const auto old_relocation = reinterpret_cast<int (*)()>(a->trampoline().data());
+    a->reset();
+    EXPECT_EQ(old_relocation(), 1);
+
+    // The target's code changes while no hook is enabled, so enabling b relocates it again.
+    *immediate = 2;
+    ASSERT_TRUE(b->enable().has_value());
+    EXPECT_EQ(b->call<int>(), 2);
+
+    // A call that entered the old relocation before that may still be running it, so its memory can't go to the next
+    // trampoline the allocator hands out.
+    auto c = SafetyHookInline::create(allocator, other, Hook::fn);
+    ASSERT_TRUE(c.has_value());
+    EXPECT_EQ(old_relocation(), 1);
+}
+
 #if SAFETYHOOK_OS_WINDOWS
 // Only Windows traps threads while patching; elsewhere patching code another thread is running is a race.
 TEST(InlineHook, StackedHooksToggledWhileTargetIsRunning) {
