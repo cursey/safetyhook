@@ -181,6 +181,9 @@ struct Site {
     Allocation owned_trampoline{};    // Holds the relocated code once no hook's trampoline is it.
     uint8_t* patched_to{};            // Null while the target is unpatched.
     std::vector<StackedHook> hooks{}; // Bottom to top.
+    // Relocations that were replaced. A call that went through a hook's trampoline may still be running one (or about
+    // to return into it), so they're kept for as long as the target has hooks.
+    std::vector<Allocation> retired_trampolines{};
 };
 
 // Leaked intentionally so they outlive the destructors of any static/global hooks (avoids teardown-order UB).
@@ -283,8 +286,6 @@ static void evacuate(uint8_t* target, const Site& site) {
 // the target can't be written (e.g. the target was freed). Each redirect that was written is kept track of, so calling
 // this again with the hooks as they were puts them back.
 static std::expected<void, InlineHook::Error> relink(uint8_t* target, Site& site) {
-    Allocation replaced_trampoline{}; // Freed once nothing leads to it.
-
     if (site.patched_to == nullptr) {
         // The target can be gone by now (e.g. its module was unloaded), and then there's nothing to compare or patch.
         if (!vm_is_readable(target, site.original_bytes.size())) {
@@ -301,7 +302,10 @@ static std::expected<void, InlineHook::Error> relink(uint8_t* target, Site& site
             }
 
             use_relocation(site, *relocation);
-            replaced_trampoline = std::exchange(site.owned_trampoline, std::move(relocation->trampoline));
+
+            if (auto replaced = std::exchange(site.owned_trampoline, std::move(relocation->trampoline))) {
+                site.retired_trampolines.emplace_back(std::move(replaced));
+            }
         }
     }
 
