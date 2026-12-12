@@ -1,6 +1,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstdlib>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -479,10 +480,23 @@ TEST(InlineHook, VirtualProtectIsHookedAndUnhooked) {
         }
     };
 
+    auto protect_of = [](void* address) {
+        MEMORY_BASIC_INFORMATION mbi{};
+        VirtualQuery(address, &mbi, sizeof(mbi));
+        return mbi.Protect;
+    };
+
     // safetyhook calls `VirtualProtect` itself while it patches, so its page has to stay executable both when hooking
-    // and when unhooking.
-    hook = safetyhook::create_inline(reinterpret_cast<void*>(&VirtualProtect), Hook::fn);
-    ASSERT_TRUE(hook);
+    // and when unhooking, and get its protection back after. The hook is assigned before it's enabled, so the calls
+    // made right after the jmp is written go through it.
+    auto* target = reinterpret_cast<void*>(&VirtualProtect);
+    auto original_protect = protect_of(target);
+    auto created = SafetyHookInline::create(target, Hook::fn, SafetyHookInline::StartDisabled);
+    ASSERT_TRUE(created.has_value());
+    hook = std::move(*created);
+    ASSERT_TRUE(hook.enable().has_value());
+
+    EXPECT_EQ(protect_of(target), original_protect);
 
     DWORD protect{};
     EXPECT_NE(VirtualProtect(&protect, sizeof(protect), PAGE_READWRITE, &protect), FALSE);
@@ -491,10 +505,165 @@ TEST(InlineHook, VirtualProtectIsHookedAndUnhooked) {
     hook.reset();
     calls = 0;
 
+    EXPECT_EQ(protect_of(target), original_protect);
     EXPECT_NE(VirtualProtect(&protect, sizeof(protect), PAGE_READWRITE, &protect), FALSE);
     EXPECT_EQ(calls, 0);
 }
+
+TEST(InlineHook, HookedVirtualQueryDoesNotDeadlockTheTrapHandler) {
+    static SafetyHookInline* hook_ptr{};
+    static thread_local bool faulting{};
+    static std::thread disabling{};
+    static std::atomic<int> done{};
+    static int data{};
+    SafetyHookInline hook;
+    hook_ptr = &hook;
+    done = 0;
+
+    // An execute fault on data makes the trap handler call `VirtualQuery`. While it's in there, the hook is disabled on
+    // another thread, which holds the hook's mutex while it waits for the trap mutex. So the handler can't hold the
+    // trap mutex while it queries.
+    struct Hook {
+        static SIZE_T WINAPI fn(LPCVOID address, PMEMORY_BASIC_INFORMATION mbi, SIZE_T size) {
+            if (faulting) {
+                faulting = false;
+                disabling = std::thread{[] {
+                    EXPECT_TRUE(hook_ptr->disable().has_value());
+                    ++done;
+                }};
+                std::this_thread::sleep_for(200ms);
+            }
+
+            return hook_ptr->stdcall<SIZE_T>(address, mbi, size);
+        }
+    };
+
+    // Added last, so the trap handler sees the fault first.
+    struct Handler {
+        static LONG CALLBACK fn(PEXCEPTION_POINTERS exp) {
+            auto* record = exp->ExceptionRecord;
+            auto ours = record->ExceptionCode == EXCEPTION_ACCESS_VIOLATION &&
+                        record->ExceptionInformation[1] == reinterpret_cast<ULONG_PTR>(&data);
+
+            return ours ? EXCEPTION_CONTINUE_EXECUTION : EXCEPTION_CONTINUE_SEARCH;
+        }
+    };
+
+    auto created =
+        SafetyHookInline::create(reinterpret_cast<void*>(&VirtualQuery), Hook::fn, SafetyHookInline::StartDisabled);
+    ASSERT_TRUE(created.has_value());
+    hook = std::move(*created);
+    ASSERT_TRUE(hook.enable().has_value());
+
+    auto handler = AddVectoredExceptionHandler(0, Handler::fn);
+    ASSERT_NE(handler, nullptr);
+
+    std::thread faulting_thread{[] {
+        faulting = true;
+        ULONG_PTR info[]{EXCEPTION_EXECUTE_FAULT, reinterpret_cast<ULONG_PTR>(&data)};
+        RaiseException(EXCEPTION_ACCESS_VIOLATION, 0, 2, info);
+        ++done;
+    }};
+
+    for (auto i = 0; i < 500 && done < 2; ++i) {
+        std::this_thread::sleep_for(10ms);
+    }
+
+    if (done < 2) {
+        // Both threads hold locks that every later test needs, so stop here.
+        ADD_FAILURE() << "Deadlocked";
+        std::_Exit(1);
+    }
+
+    faulting_thread.join();
+    disabling.join();
+    RemoveVectoredExceptionHandler(handler);
+}
+
+TEST(InlineHook, FailedPatchKeepsTheTraps) {
+    struct Hook {
+        static void SAFETYHOOK_FASTCALL fn(uintptr_t) {}
+    };
+
+    Xbyak::CodeGenerator cg{};
+    cg.mov(eax, 42);
+    cg.ret();
+    cg.nop(10, false);
+
+    auto* fn = const_cast<uint8_t*>(cg.getCode());
+    auto hook = SafetyHookInline::create(fn, Hook::fn);
+    ASSERT_TRUE(hook.has_value());
+    auto* tramp = hook->trampoline().data();
+
+    EXPECT_EQ(where_trap_moves(fn, tramp, fn, 1), tramp);
+
+    // A view of a read-only section can't be made writable, so patching it fails after the trap is added. Like in a
+    // failed disable, `to` is the target, so the trap from hooking it gets replaced first.
+    auto section = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READONLY, 0, 0x1000, nullptr);
+    ASSERT_NE(section, nullptr);
+    auto* view = static_cast<uint8_t*>(MapViewOfFile(section, FILE_MAP_READ, 0, 0, 0x1000));
+    ASSERT_NE(view, nullptr);
+
+    EXPECT_FALSE(safetyhook::trap_threads(view, 1, fn, 1, {{view, fn}}, [] {}).has_value());
+
+    // The code didn't change, so a thread at the target still has to go to the trampoline.
+    EXPECT_EQ(where_trap_moves(fn, tramp, fn, 1), tramp);
+
+    UnmapViewOfFile(view);
+    CloseHandle(section);
+}
 #endif
+
+TEST(InlineHook, FunctionSharingAPageWithItsTrampolineStaysExecutable) {
+    static SafetyHookInline* hook_ptr{};
+    SafetyHookInline hook;
+    hook_ptr = &hook;
+
+    struct Hook {
+        static int fn() { return hook_ptr->call<int>() + 1; }
+    };
+
+    // Code allocated from the same `Allocator` as the trampoline can share a page with it. The block starts with a free
+    // gap for the trampoline, followed by the code.
+    auto page_size = safetyhook::system_info().page_size;
+    auto allocator = safetyhook::Allocator::create();
+    auto block = allocator->allocate(page_size * 3);
+    ASSERT_TRUE(block.has_value());
+    auto* start = block->data();
+    block->free();
+
+    auto gap = allocator->allocate(64);
+    auto code = allocator->allocate(page_size * 2);
+    ASSERT_TRUE(gap.has_value() && code.has_value());
+    ASSERT_EQ(gap->data(), start);
+    ASSERT_EQ(code->data(), start + 64);
+    std::fill_n(code->data(), code->size(), static_cast<uint8_t>(0x90));
+    gap->free();
+
+    // One function on the trampoline's page, and one whose first instruction crosses into the next page.
+    for (auto* target : {start + 64, start + page_size - 4}) {
+        SCOPED_TRACE(target == start + 64 ? "Same page" : "Crossing into the next page");
+
+        constexpr uint8_t mov_eax_42_ret[]{0xB8, 42, 0x00, 0x00, 0x00, 0xC3};
+        std::copy(std::begin(mov_eax_42_ret), std::end(mov_eax_42_ret), target);
+
+        auto fn = reinterpret_cast<int (*)()>(target);
+        auto created = SafetyHookInline::create(allocator, fn, Hook::fn);
+        ASSERT_TRUE(created.has_value());
+        hook = std::move(*created);
+        ASSERT_EQ(hook.trampoline().data(), start);
+
+        ASSERT_TRUE(safetyhook::vm_is_executable(target));
+        ASSERT_TRUE(safetyhook::vm_is_executable(target + 4));
+        EXPECT_EQ(fn(), 43);
+
+        hook.reset();
+
+        ASSERT_TRUE(safetyhook::vm_is_executable(target));
+        ASSERT_TRUE(safetyhook::vm_is_executable(target + 4));
+        EXPECT_EQ(fn(), 42);
+    }
+}
 
 TEST(InlineHook, HookOnFreedMemoryFailsToEnableAndDisable) {
     struct Hook {
