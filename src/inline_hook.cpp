@@ -197,6 +197,8 @@ InlineHook& InlineHook::operator=(InlineHook&& other) noexcept {
         m_destination = other.m_destination;
         m_trampoline = std::move(other.m_trampoline);
         m_trampoline_size = other.m_trampoline_size;
+        m_ips_to_trampoline = std::move(other.m_ips_to_trampoline);
+        m_ips_to_original = std::move(other.m_ips_to_original);
         m_original_bytes = std::move(other.m_original_bytes);
         m_enabled = other.m_enabled;
         m_type = other.m_type;
@@ -240,6 +242,8 @@ std::expected<void, InlineHook::Error> InlineHook::setup(
 std::expected<void, InlineHook::Error> InlineHook::e9_hook(const std::shared_ptr<Allocator>& allocator) {
     m_original_bytes.clear();
     m_trampoline_size = 0;
+    m_ips_to_trampoline.clear();
+    m_ips_to_original.clear();
 
     std::vector<uint8_t*> desired_addresses{m_target};
     std::vector<std::pair<uint8_t*, size_t>> relocated_offsets{}; // Original instruction -> offset in the trampoline.
@@ -305,6 +309,14 @@ std::expected<void, InlineHook::Error> InlineHook::e9_hook(const std::shared_ptr
             return std::unexpected{Error::failed_to_decode_instruction(ip)};
         }
 
+        // A thread at the start isn't moved: it waits, then runs the new jmp into the hook. Sending it to the
+        // trampoline would skip the hook whenever the page is patched while the hook is enabled.
+        if (ip != m_target) {
+            m_ips_to_trampoline.emplace_back(ip, tramp_ip);
+        }
+
+        m_ips_to_original.emplace_back(tramp_ip, ip);
+
         const auto is_relative = (ix.attributes & ZYDIS_ATTRIB_IS_RELATIVE) != 0;
 
         if (is_relative && ix.raw.disp.size == 32) {
@@ -314,7 +326,8 @@ std::expected<void, InlineHook::Error> InlineHook::e9_hook(const std::shared_ptr
             store(tramp_ip + ix.raw.disp.offset, static_cast<int32_t>(new_disp));
             tramp_ip += ix.length;
         } else if (is_relative) {
-            auto target_address = ip + ix.length + ix.raw.imm[0].value.s;
+            auto original_target = ip + ix.length + ix.raw.imm[0].value.s;
+            auto target_address = original_target;
 
             // A branch to an instruction we copied has to go to the copy.
             if (target_address >= m_target && target_address < m_target + m_original_bytes.size()) {
@@ -340,6 +353,9 @@ std::expected<void, InlineHook::Error> InlineHook::e9_hook(const std::shared_ptr
                 push.value = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(ip + ix.length));
                 store(tramp_ip, push);
                 store(tramp_ip + sizeof(push), make_jmp_e9(tramp_ip + sizeof(push), target_address));
+
+                // Past the push, a thread is where the call would have taken it.
+                m_ips_to_original.emplace_back(tramp_ip + sizeof(push), original_target);
                 tramp_ip += sizeof(push) + sizeof(JmpE9);
                 continue;
             }
@@ -378,6 +394,10 @@ std::expected<void, InlineHook::Error> InlineHook::e9_hook(const std::shared_ptr
                 store(tramp_ip + ix.raw.imm[0].offset, static_cast<int8_t>(sizeof(jmp_to_not_taken)));
                 store(tramp_ip + ix.length, jmp_to_not_taken);
                 store(jmp_to_target, make_jmp_e9(jmp_to_target, target_address));
+
+                // A thread on either jump has already run the instruction, so it continues where that sent it.
+                m_ips_to_original.emplace_back(tramp_ip + ix.length, ip + ix.length);
+                m_ips_to_original.emplace_back(jmp_to_target, original_target);
                 tramp_ip = jmp_to_target + sizeof(JmpE9);
             }
         } else {
@@ -396,14 +416,17 @@ std::expected<void, InlineHook::Error> InlineHook::e9_hook(const std::shared_ptr
     // jmp from trampoline to original.
     auto src = reinterpret_cast<uint8_t*>(&trampoline_epilogue->jmp_to_original);
     auto dst = m_target + m_original_bytes.size();
+    m_ips_to_original.emplace_back(src, dst);
 
     if (auto result = emit_jmp_e9(src, dst); !result) {
         return std::unexpected{result.error()};
     }
 
-    // jmp from trampoline to destination.
+    // jmp from trampoline to destination. A thread on it has entered the hook, so it keeps going to the destination
+    // when the hook is disabled, even if the trampoline is released before its fault is handled.
     src = reinterpret_cast<uint8_t*>(&trampoline_epilogue->jmp_to_destination);
     dst = m_destination;
+    m_ips_to_original.emplace_back(src, dst);
 
 #if SAFETYHOOK_ARCH_X86_64
     auto data = reinterpret_cast<uint8_t*>(&trampoline_epilogue->destination_address);
@@ -426,6 +449,9 @@ std::expected<void, InlineHook::Error> InlineHook::e9_hook(const std::shared_ptr
 std::expected<void, InlineHook::Error> InlineHook::ff_hook(const std::shared_ptr<Allocator>& allocator) {
     m_original_bytes.clear();
     m_trampoline_size = sizeof(TrampolineEpilogueFF);
+    m_ips_to_trampoline.clear();
+    m_ips_to_original.clear();
+    std::vector<size_t> instruction_offsets{};
     ZydisDecodedInstruction ix{};
 
     for (auto ip = m_target; ip < m_target + sizeof(JmpFF) + sizeof(uintptr_t); ip += ix.length) {
@@ -440,6 +466,7 @@ std::expected<void, InlineHook::Error> InlineHook::ff_hook(const std::shared_ptr
             return std::unexpected{Error::ip_relative_instruction_out_of_range(ip)};
         }
 
+        instruction_offsets.emplace_back(m_original_bytes.size());
         m_original_bytes.insert(m_original_bytes.end(), ip, ip + ix.length);
         m_trampoline_size += ix.length;
     }
@@ -454,6 +481,16 @@ std::expected<void, InlineHook::Error> InlineHook::ff_hook(const std::shared_ptr
 
     std::copy(m_original_bytes.begin(), m_original_bytes.end(), m_trampoline.data());
 
+    // The instructions are copied as is, so they keep their offsets. Like in `e9_hook`, a thread at the start isn't
+    // moved.
+    for (auto offset : instruction_offsets) {
+        if (offset != 0) {
+            m_ips_to_trampoline.emplace_back(m_target + offset, m_trampoline.data() + offset);
+        }
+
+        m_ips_to_original.emplace_back(m_trampoline.data() + offset, m_target + offset);
+    }
+
     const auto trampoline_epilogue =
         reinterpret_cast<TrampolineEpilogueFF*>(m_trampoline.data() + m_trampoline_size - sizeof(TrampolineEpilogueFF));
 
@@ -461,6 +498,7 @@ std::expected<void, InlineHook::Error> InlineHook::ff_hook(const std::shared_ptr
     auto src = reinterpret_cast<uint8_t*>(&trampoline_epilogue->jmp_to_original);
     auto dst = m_target + m_original_bytes.size();
     auto data = reinterpret_cast<uint8_t*>(&trampoline_epilogue->original_address);
+    m_ips_to_original.emplace_back(src, dst);
 
     if (auto result = emit_jmp_ff(src, dst, data); !result) {
         return std::unexpected{result.error()};
@@ -482,7 +520,7 @@ std::expected<void, InlineHook::Error> InlineHook::enable() {
     std::optional<Error> error;
 
     // jmp from original to trampoline.
-    trap_threads(m_target, m_trampoline.data(), m_original_bytes.size(), [this, &error] {
+    auto emit_jmp = [this, &error] {
         if (m_type == Type::E9) {
             auto trampoline_epilogue = reinterpret_cast<TrampolineEpilogueE9*>(
                 m_trampoline.address() + m_trampoline_size - sizeof(TrampolineEpilogueE9));
@@ -502,7 +540,13 @@ std::expected<void, InlineHook::Error> InlineHook::enable() {
             }
         }
 #endif
-    });
+    };
+
+    if (auto result = trap_threads(
+            m_target, m_original_bytes.size(), m_trampoline.data(), m_trampoline_size, m_ips_to_trampoline, emit_jmp);
+        !result) {
+        return std::unexpected{Error::failed_to_unprotect(m_target)};
+    }
 
     if (error) {
         return std::unexpected{*error};
@@ -520,8 +564,11 @@ std::expected<void, InlineHook::Error> InlineHook::disable() {
         return {};
     }
 
-    trap_threads(m_trampoline.data(), m_target, m_original_bytes.size(),
-        [this] { std::copy(m_original_bytes.begin(), m_original_bytes.end(), m_target); });
+    if (auto result = trap_threads(m_trampoline.data(), m_trampoline_size, m_target, m_original_bytes.size(),
+            m_ips_to_original, [this] { std::copy(m_original_bytes.begin(), m_original_bytes.end(), m_target); });
+        !result) {
+        return std::unexpected{Error::failed_to_unprotect(m_target)};
+    }
 
     m_enabled = false;
 

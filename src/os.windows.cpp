@@ -1,6 +1,8 @@
+#include <atomic>
 #include <map>
 #include <memory>
 #include <mutex>
+#include <set>
 
 #include "safetyhook/common.hpp"
 #include "safetyhook/utility.hpp"
@@ -160,20 +162,26 @@ SystemInfo system_info() {
 }
 
 struct TrapInfo {
-    uint8_t* from_page_start;
-    uint8_t* from_page_end;
     uint8_t* from;
-    uint8_t* to_page_start;
-    uint8_t* to_page_end;
-    uint8_t* to;
-    size_t len;
+    size_t from_size;
+    std::vector<std::pair<uint8_t*, uint8_t*>> ip_map;
 };
 
 class TrapManager final {
 public:
+    using Traps = std::map<uint8_t*, TrapInfo>;
+    using Pages = std::set<uint8_t*>;
+
     static std::mutex mutex;
     static std::unique_ptr<TrapManager> instance;
     static bool is_destructed;
+    // How many `trap_threads` calls have pages protected right now, and how many have finished. A call that finishes
+    // increments `patched` before it decrements `patching`.
+    static std::atomic<int32_t> patching;
+    static std::atomic<uint32_t> patched;
+    // The trap of the `trap_threads` call that hasn't protected its pages yet. Its map isn't used until then, since a
+    // thread moved into `to` could run it unpatched (e.g. the hook's jmp while unhooking, if protecting `from` fails).
+    static std::atomic<TrapInfo*> pending;
 
     TrapManager() { m_trap_veh = AddVectoredExceptionHandler(1, trap_handler); }
     ~TrapManager() {
@@ -185,7 +193,7 @@ public:
 
     TrapInfo* find_trap(uint8_t* address) {
         auto search = std::find_if(m_traps.begin(), m_traps.end(), [address](auto& trap) {
-            return address >= trap.second.from && address < trap.second.from + trap.second.len;
+            return address >= trap.second.from && address < trap.second.from + trap.second.from_size;
         });
 
         if (search == m_traps.end()) {
@@ -195,92 +203,160 @@ public:
         return &search->second;
     }
 
-    TrapInfo* find_trap_page(uint8_t* address) {
-        auto search = std::find_if(m_traps.begin(), m_traps.end(), [address](auto& trap) {
-            return address >= trap.second.from_page_start && address < trap.second.from_page_end;
-        });
+    bool is_trapped_page(uint8_t* address) const { return m_pages.contains(align_down(address, 0x1000)); }
 
-        if (search != m_traps.end()) {
-            return &search->second;
+    static void add_pages(uint8_t* address, size_t size, Pages& pages) {
+        for (auto* page = align_down(address, 0x1000); page < address + size; page += 0x1000) {
+            pages.insert(page);
         }
-
-        search = std::find_if(m_traps.begin(), m_traps.end(), [address](auto& trap) {
-            return address >= trap.second.to_page_start && address < trap.second.to_page_end;
-        });
-
-        if (search != m_traps.end()) {
-            return &search->second;
-        }
-
-        return nullptr;
     }
 
-    void add_trap(uint8_t* from, uint8_t* to, size_t len) {
-        TrapInfo info{};
-        info.from_page_start = align_down(from, 0x1000);
-        info.from_page_end = align_up(from + len, 0x1000);
-        info.from = from;
-        info.to_page_start = align_down(to, 0x1000);
-        info.to_page_end = align_up(to + len, 0x1000);
-        info.to = to;
-        info.len = len;
+    // The caller builds `trap` (one trap for `from`) and its `pages` before taking the mutex. The traps this replaces
+    // are moved to `replaced`, so `remove_trap` can put them back if the patch fails. Only map and set nodes are moved
+    // here, so nothing is allocated or freed under the mutex.
+    void add_trap(Traps& trap, Pages& pages, uint8_t* to, size_t to_size, Traps& replaced) {
+        auto& info = trap.begin()->second;
 
-        m_traps.insert_or_assign(from, std::move(info));
+        // An older trap for the same `from` is replaced even if the overlap checks below miss it (e.g. when `from_size`
+        // is 0), so the new trap can always be added.
+        replaced.insert(m_traps.extract(info.from));
+
+        // A page stays trapped even after its trap is replaced, so a fault there that's handled late is still resumed.
+        m_pages.merge(pages);
+
+        // Traps are kept, so a fault that's handled after `trap_threads` returns is still moved. An older trap whose
+        // `from` overlaps this trap's `from` or `to` describes code that used to be there (this hook before it was
+        // disabled, or a freed trampoline whose memory was reused), so it would send threads to the wrong place.
+        extract_traps(info.from, info.from_size, replaced);
+        extract_traps(to, to_size, replaced);
+        m_traps.merge(trap);
+    }
+
+    // Moves the traps whose `from` overlaps [address, address + size) to `out`.
+    void extract_traps(uint8_t* address, size_t size, Traps& out) {
+        for (auto it = m_traps.begin(); it != m_traps.end();) {
+            if (overlaps(it->second, address, size)) {
+                out.insert(m_traps.extract(it++));
+            } else {
+                ++it;
+            }
+        }
+    }
+
+    // Undoes `add_trap` when the patch fails. The code didn't change, so the traps it replaced still describe it. The
+    // failed trap ends up in `replaced`, so it's freed by the caller.
+    void remove_trap(uint8_t* from, Traps& replaced) {
+        auto failed = m_traps.extract(from);
+        m_traps.merge(replaced);
+        replaced.insert(std::move(failed));
     }
 
 private:
-    std::map<uint8_t*, TrapInfo> m_traps;
+    Traps m_traps;
+    Pages m_pages;
     PVOID m_trap_veh{};
+
+    static bool overlaps(const TrapInfo& trap, uint8_t* address, size_t size) {
+        return trap.from < address + size && address < trap.from + trap.from_size;
+    }
 
     static LONG CALLBACK trap_handler(PEXCEPTION_POINTERS exp) {
         auto exception_code = exp->ExceptionRecord->ExceptionCode;
 
-        if (exception_code != EXCEPTION_ACCESS_VIOLATION) {
+        // Trapped pages only lose execute access, so any other fault is a real one, and resuming it would just fault
+        // again forever.
+        if (exception_code != EXCEPTION_ACCESS_VIOLATION ||
+            exp->ExceptionRecord->ExceptionInformation[0] != EXCEPTION_EXECUTE_FAULT) {
             return EXCEPTION_CONTINUE_SEARCH;
         }
 
-        std::scoped_lock lock{mutex};
         auto* faulting_address = reinterpret_cast<uint8_t*>(exp->ExceptionRecord->ExceptionInformation[1]);
-        auto* trap = instance->find_trap(faulting_address);
+        auto resumable = can_resume(faulting_address);
+        std::scoped_lock lock{mutex};
 
-        if (trap == nullptr) {
-            if (instance->find_trap_page(faulting_address) != nullptr) {
+        // A thread at an instruction in a trap's map goes where the map says, even if the page can't run anymore (e.g.
+        // a trampoline whose memory was released right after it was unhooked).
+        if (auto* trap = instance->find_trap(faulting_address); trap != nullptr && trap != pending.load()) {
+            auto* ctx = exp->ContextRecord;
+
+#if SAFETYHOOK_ARCH_X86_64
+            auto* ip = reinterpret_cast<uint8_t*>(ctx->Rip);
+#elif SAFETYHOOK_ARCH_X86_32
+            auto* ip = reinterpret_cast<uint8_t*>(ctx->Eip);
+#endif
+
+            auto new_ip = std::find_if(
+                trap->ip_map.begin(), trap->ip_map.end(), [ip](const auto& pair) { return pair.first == ip; });
+
+            if (new_ip != trap->ip_map.end()) {
+                fix_ip(ctx, new_ip->first, new_ip->second);
                 return EXCEPTION_CONTINUE_EXECUTION;
-            } else {
-                return EXCEPTION_CONTINUE_SEARCH;
             }
         }
 
-        auto* ctx = exp->ContextRecord;
+        // Any other IP on a trapped page (e.g. the middle of an instruction) stays where it is: the thread faults again
+        // until the protections are restored, then runs whatever is there.
+        return resumable && instance->is_trapped_page(faulting_address) ? EXCEPTION_CONTINUE_EXECUTION
+                                                                        : EXCEPTION_CONTINUE_SEARCH;
+    }
 
-        for (size_t i = 0; i < trap->len; i++) {
-            fix_ip(ctx, trap->from + i, trap->to + i);
+    // A fault on a trapped page is expected while it's being patched, or when it's handled late and the page can run
+    // again. Otherwise, the page lost execute access for a real reason (e.g. it was freed and reused), and resuming
+    // would fault forever. This runs without the trap mutex, because `VirtualQuery` can be hooked, and disabling that
+    // hook holds the hook's mutex while it waits for the trap mutex.
+    static bool can_resume(uint8_t* address) {
+        while (true) {
+            auto patched_before = patched.load();
+
+            if (patching.load() != 0 || can_execute(address)) {
+                return true;
+            }
+
+            // A patch that protected the page before the query either still counts in `patching`, or has finished and
+            // changed `patched`. If neither happened, the page really can't run. Otherwise, it's checked again.
+            if (patching.load() == 0 && patched.load() == patched_before) {
+                return false;
+            }
+        }
+    }
+
+    static bool can_execute(uint8_t* address) {
+        MEMORY_BASIC_INFORMATION mbi{};
+
+        if (VirtualQuery(address, &mbi, sizeof(mbi)) == 0 || mbi.State != MEM_COMMIT) {
+            return false;
         }
 
-        return EXCEPTION_CONTINUE_EXECUTION;
+        return (mbi.Protect & (PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)) !=
+               0;
     }
 };
 
 std::mutex TrapManager::mutex;
 std::unique_ptr<TrapManager> TrapManager::instance;
 bool TrapManager::is_destructed = false;
+std::atomic<int32_t> TrapManager::patching = 0;
+std::atomic<uint32_t> TrapManager::patched = 0;
+std::atomic<TrapInfo*> TrapManager::pending = nullptr;
 
 void find_me() {
 }
 
 static std::mutex virtual_protect_mutex;
 
-void trap_threads(uint8_t* from, uint8_t* to, size_t len, const std::function<void()>& run_fn) {
+std::expected<void, OsError> trap_threads(uint8_t* from, size_t from_size, uint8_t* to, size_t to_size,
+    const std::vector<std::pair<uint8_t*, uint8_t*>>& ip_map, const std::function<void()>& run_fn) {
     MEMORY_BASIC_INFORMATION find_me_mbi{};
     MEMORY_BASIC_INFORMATION from_mbi{};
     MEMORY_BASIC_INFORMATION to_mbi{};
 
     VirtualQuery(reinterpret_cast<void*>(find_me), &find_me_mbi, sizeof(find_me_mbi));
-    VirtualQuery(from, &from_mbi, sizeof(from_mbi));
-    VirtualQuery(to, &to_mbi, sizeof(to_mbi));
 
-    if (to_mbi.State != MEM_COMMIT) {
-        return;
+    // Either range can be freed (e.g. a module that was unloaded), and then `run_fn` can't write to it. It's checked
+    // before the trap is added, so nothing changes if it fails.
+    if (VirtualQuery(from, &from_mbi, sizeof(from_mbi)) == 0 || VirtualQuery(to, &to_mbi, sizeof(to_mbi)) == 0 ||
+        from_mbi.State != MEM_COMMIT || to_mbi.State != MEM_COMMIT) {
+        return std::unexpected{OsError::FAILED_TO_QUERY};
     }
 
     auto new_protect = PAGE_READWRITE;
@@ -289,41 +365,112 @@ void trap_threads(uint8_t* from, uint8_t* to, size_t len, const std::function<vo
         new_protect = PAGE_EXECUTE_READWRITE;
     }
 
+    // `VirtualProtect` is called while the pages are protected, so the pages it's on have to stay executable. When it's
+    // the hooked function, it's in `from` while hooking and in `to` while unhooking.
     auto si = system_info();
-    auto* from_page_start = align_down(from, si.page_size);
-    auto* from_page_end = align_up(from + len, si.page_size);
     auto* vp_start = reinterpret_cast<uint8_t*>(&VirtualProtect);
     auto* vp_end = vp_start + 0x20;
+    auto overlaps_vp = [&](uint8_t* address, size_t size) {
+        return align_down(address, si.page_size) < vp_end && vp_start < align_up(address + size, si.page_size);
+    };
 
-    if (!(from_page_end < vp_start || vp_end < from_page_start)) {
+    if (overlaps_vp(from, from_size) || overlaps_vp(to, to_size)) {
         new_protect = PAGE_EXECUTE_READWRITE;
     }
 
-    if (!TrapManager::is_destructed) {
+    // The trap and its pages are built before the locks, and the traps it replaces are freed after them, so keeping
+    // track of traps doesn't allocate or free while they're held (only creating `TrapManager` the first time does).
+    TrapManager::Traps trap{};
+    trap.emplace(from, TrapInfo{from, from_size, ip_map});
+    TrapManager::Pages pages{};
+    TrapManager::add_pages(from, from_size, pages);
+    TrapManager::add_pages(to, to_size, pages);
+    TrapManager::Traps replaced{};
+
+    // Make sure we aren't working on a different address in the same memory page on a different thread. It's held from
+    // adding the trap until the patch is done or undone, so another call can't replace this call's trap in between.
+    std::scoped_lock vp_lock{virtual_protect_mutex};
+    auto trapping = !TrapManager::is_destructed;
+
+    if (!trapping) {
+        // The trap handler is gone (e.g. a module is unloading and its hooks are destroyed after safetyhook's statics),
+        // so a thread that faults here would crash. Keep the pages executable instead, like on Linux.
+        new_protect = PAGE_EXECUTE_READWRITE;
+    } else {
         std::scoped_lock lock{TrapManager::mutex};
 
         if (TrapManager::instance == nullptr) {
             TrapManager::instance = std::make_unique<TrapManager>();
         }
 
-        TrapManager::instance->add_trap(from, to, len);
+        TrapManager::pending = &trap.begin()->second;
+        TrapManager::instance->add_trap(trap, pages, to, to_size, replaced);
+        ++TrapManager::patching;
     }
 
-    // Make sure we aren't working on a different address in the same memory page on a different thread.
-    std::scoped_lock vp_lock{virtual_protect_mutex};
+    // Call this once the protections are restored.
+    auto stop_patching = [&](bool failed) {
+        if (trapping) {
+            std::scoped_lock lock{TrapManager::mutex};
 
-    DWORD from_protect;
-    DWORD to_protect;
+            if (failed) {
+                TrapManager::pending = nullptr;
+                TrapManager::instance->remove_trap(from, replaced);
+            }
 
-    VirtualProtect(from, len, new_protect, &from_protect);
-    VirtualProtect(to, len, new_protect, &to_protect);
+            ++TrapManager::patched;
+            --TrapManager::patching;
+        }
+    };
+
+    // Protect `to` first: a thread trapped in `from` is moved there, and has to wait until `run_fn` is done with it.
+    auto to_protect = vm_protect(to, to_size, new_protect);
+
+    if (!to_protect) {
+        stop_patching(true);
+        return std::unexpected{to_protect.error()};
+    }
+
+    auto from_protect = vm_protect(from, from_size, new_protect);
+
+    if (!from_protect) {
+        [[maybe_unused]] auto restored_to = vm_protect(to, to_size, *to_protect);
+        stop_patching(true);
+        return std::unexpected{from_protect.error()};
+    }
+
+    // Neither range can run until `run_fn` is done with it, so threads can be moved now.
+    if (trapping) {
+        TrapManager::pending = nullptr;
+    }
+
+    // `vm_protect` returns the old protection of a range's first page. If `from` starts on one of `to`'s pages, that's
+    // the protection just set for `to`, so `to`'s old protection is used instead.
+    auto* from_page = align_down(from, si.page_size);
+    auto from_old_protect =
+        from_page >= align_down(to, si.page_size) && from_page < align_up(to + to_size, si.page_size) ? *to_protect
+                                                                                                      : *from_protect;
 
     if (run_fn) {
         run_fn();
     }
 
-    VirtualProtect(to, len, to_protect, &to_protect);
-    VirtualProtect(from, len, from_protect, &from_protect);
+    // Restore them in reverse order, so `to`'s protection wins on pages they share.
+    [[maybe_unused]] auto restored_from = vm_protect(from, from_size, from_old_protect);
+    [[maybe_unused]] auto restored_to = vm_protect(to, to_size, *to_protect);
+    stop_patching(false);
+
+    return {};
+}
+
+void forget_traps(uint8_t* address, size_t size) {
+    // Declared before the lock, so the traps it takes are freed after it's released.
+    TrapManager::Traps forgotten{};
+    std::scoped_lock lock{TrapManager::mutex};
+
+    if (!TrapManager::is_destructed && TrapManager::instance != nullptr) {
+        TrapManager::instance->extract_traps(address, size, forgotten);
+    }
 }
 
 void fix_ip(ThreadContext thread_ctx, uint8_t* old_ip, uint8_t* new_ip) {

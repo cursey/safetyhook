@@ -86,6 +86,8 @@ std::expected<uint32_t, OsError> vm_protect(uint8_t* address, size_t size, uint3
     size = size + static_cast<size_t>(address - addr);
 
     if (mprotect(addr, size, static_cast<int>(protect)) == -1) {
+        // If part of the range isn't mapped, `mprotect` still changes the pages before it, so put them back.
+        mprotect(addr, size, static_cast<int>(old_protect));
         return std::unexpected{OsError::FAILED_TO_PROTECT};
     }
 
@@ -186,13 +188,32 @@ SystemInfo system_info() {
     return info;
 }
 
-void trap_threads([[maybe_unused]] uint8_t* from, [[maybe_unused]] uint8_t* to, [[maybe_unused]] size_t len,
-    const std::function<void()>& run_fn) {
-    auto from_protect = vm_protect(from, len, VM_ACCESS_RWX).value_or(0);
-    auto to_protect = vm_protect(to, len, VM_ACCESS_RWX).value_or(0);
-    run_fn();
-    vm_protect(to, len, to_protect);
-    vm_protect(from, len, from_protect);
+std::expected<void, OsError> trap_threads(uint8_t* from, size_t from_size, uint8_t* to, size_t to_size,
+    [[maybe_unused]] const std::vector<std::pair<uint8_t*, uint8_t*>>& ip_map, const std::function<void()>& run_fn) {
+    auto from_protect = vm_protect(from, from_size, VM_ACCESS_RWX);
+
+    if (!from_protect) {
+        return std::unexpected{from_protect.error()};
+    }
+
+    auto to_protect = vm_protect(to, to_size, VM_ACCESS_RWX);
+
+    if (!to_protect) {
+        [[maybe_unused]] auto restored_from = vm_protect(from, from_size, *from_protect);
+        return std::unexpected{to_protect.error()};
+    }
+
+    if (run_fn) {
+        run_fn();
+    }
+
+    [[maybe_unused]] auto restored_to = vm_protect(to, to_size, *to_protect);
+    [[maybe_unused]] auto restored_from = vm_protect(from, from_size, *from_protect);
+
+    return {};
+}
+
+void forget_traps([[maybe_unused]] uint8_t* address, [[maybe_unused]] size_t size) {
 }
 
 void fix_ip([[maybe_unused]] ThreadContext ctx, [[maybe_unused]] uint8_t* old_ip, [[maybe_unused]] uint8_t* new_ip) {
