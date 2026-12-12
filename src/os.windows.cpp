@@ -179,6 +179,9 @@ public:
     // increments `patched` before it decrements `patching`.
     static std::atomic<int32_t> patching;
     static std::atomic<uint32_t> patched;
+    // The trap of the `trap_threads` call that hasn't protected its pages yet. Its map isn't used until then, since a
+    // thread moved into `to` could run it unpatched (e.g. the hook's jmp while unhooking, if protecting `from` fails).
+    static std::atomic<TrapInfo*> pending;
 
     TrapManager() { m_trap_veh = AddVectoredExceptionHandler(1, trap_handler); }
     ~TrapManager() {
@@ -273,7 +276,7 @@ private:
 
         // A thread at an instruction in a trap's map goes where the map says, even if the page can't run anymore (e.g.
         // a trampoline whose memory was released right after it was unhooked).
-        if (auto* trap = instance->find_trap(faulting_address); trap != nullptr) {
+        if (auto* trap = instance->find_trap(faulting_address); trap != nullptr && trap != pending.load()) {
             auto* ctx = exp->ContextRecord;
 
 #if SAFETYHOOK_ARCH_X86_64
@@ -291,9 +294,8 @@ private:
             }
         }
 
-        // Any other IP on a trapped page (e.g. the middle of an instruction, or the trampoline's jmp to the
-        // destination) stays where it is: the thread faults again until the protections are restored, then runs
-        // whatever is there.
+        // Any other IP on a trapped page (e.g. the middle of an instruction) stays where it is: the thread faults again
+        // until the protections are restored, then runs whatever is there.
         return resumable && instance->is_trapped_page(faulting_address) ? EXCEPTION_CONTINUE_EXECUTION
                                                                         : EXCEPTION_CONTINUE_SEARCH;
     }
@@ -335,6 +337,7 @@ std::unique_ptr<TrapManager> TrapManager::instance;
 bool TrapManager::is_destructed = false;
 std::atomic<int32_t> TrapManager::patching = 0;
 std::atomic<uint32_t> TrapManager::patched = 0;
+std::atomic<TrapInfo*> TrapManager::pending = nullptr;
 
 void find_me() {
 }
@@ -400,6 +403,7 @@ std::expected<void, OsError> trap_threads(uint8_t* from, size_t from_size, uint8
             TrapManager::instance = std::make_unique<TrapManager>();
         }
 
+        TrapManager::pending = &trap.begin()->second;
         TrapManager::instance->add_trap(trap, pages, to, to_size, replaced);
         ++TrapManager::patching;
     }
@@ -410,6 +414,7 @@ std::expected<void, OsError> trap_threads(uint8_t* from, size_t from_size, uint8
             std::scoped_lock lock{TrapManager::mutex};
 
             if (failed) {
+                TrapManager::pending = nullptr;
                 TrapManager::instance->remove_trap(from, replaced);
             }
 
@@ -432,6 +437,11 @@ std::expected<void, OsError> trap_threads(uint8_t* from, size_t from_size, uint8
         [[maybe_unused]] auto restored_to = vm_protect(to, to_size, *to_protect);
         stop_patching(true);
         return std::unexpected{from_protect.error()};
+    }
+
+    // Neither range can run until `run_fn` is done with it, so threads can be moved now.
+    if (trapping) {
+        TrapManager::pending = nullptr;
     }
 
     // `vm_protect` returns the old protection of a range's first page. If `from` starts on one of `to`'s pages, that's

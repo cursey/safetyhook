@@ -358,7 +358,7 @@ TEST(InlineHook, ThreadIsNotMovedByTrapOfFreedTrampoline) {
     EXPECT_EQ(where_trap_moves(tramp, other, tramp, 0), nullptr);
 }
 
-TEST(InlineHook, ThreadInReleasedTrampolineIsMovedToTheTarget) {
+TEST(InlineHook, ThreadInReleasedTrampolineIsMoved) {
     struct Hook {
         static int fn() { return 0; }
     };
@@ -369,19 +369,21 @@ TEST(InlineHook, ThreadInReleasedTrampolineIsMovedToTheTarget) {
     cg.nop(10, false);
 
     auto fn = cg.getCode<int (*)()>();
-    int (*tramp)(){};
+    uint8_t* tramp{};
 
     // Unhooking leaves a trap for the trampoline, and then its allocator releases the memory.
     {
         auto allocator = safetyhook::Allocator::create();
         auto hook = SafetyHookInline::create(allocator, fn, Hook::fn);
         ASSERT_TRUE(hook.has_value());
-        tramp = reinterpret_cast<int (*)()>(hook->trampoline().data());
+        tramp = hook->trampoline().data();
     }
 
-    // Like a thread that was in the trampoline when it was unhooked, whose fault is only handled now. It still goes to
-    // the target, even though the trampoline's page can't run anymore.
-    EXPECT_EQ(tramp(), 42);
+    // Like a thread that was in the trampoline when it was unhooked, whose fault is only handled now. It still goes
+    // where the trampoline would have sent it, even though the trampoline's page can't run anymore. After `mov eax, 42`
+    // and the jmp back to the target, the trampoline's jmp to the destination is at 10.
+    EXPECT_EQ(reinterpret_cast<int (*)()>(tramp)(), 42);
+    EXPECT_EQ(reinterpret_cast<int (*)()>(tramp + 10)(), 0);
 }
 
 // Raises the access violation the CPU would for `access` at `address` (an execute fault by default), without having to
@@ -765,6 +767,33 @@ TEST(InlineHook, HookOnFreedMemoryFailsToEnableAndDisable) {
         EXPECT_EQ(hook->enabled(), enabled);
     }
 }
+
+#if SAFETYHOOK_OS_LINUX
+TEST(InlineHook, HookOnPartlyFreedMemoryStaysUnwritable) {
+    struct Hook {
+        static int fn() { return 2; }
+    };
+
+    // The target starts 3 bytes before the end of a page, and the next page is freed after the hook is created.
+    // `mprotect` makes the first page writable before it fails on the second one, so enabling has to undo that.
+    auto page_size = safetyhook::system_info().page_size;
+    auto pages = safetyhook::vm_allocate(nullptr, page_size * 2, safetyhook::VM_ACCESS_RWX);
+    ASSERT_TRUE(pages.has_value());
+
+    auto* target = *pages + page_size - 3;
+    constexpr uint8_t mov_eax_1_ret[]{0xB8, 0x01, 0x00, 0x00, 0x00, 0xC3};
+    std::copy(std::begin(mov_eax_1_ret), std::end(mov_eax_1_ret), target);
+    ASSERT_TRUE(safetyhook::vm_protect(*pages, page_size * 2, safetyhook::VM_ACCESS_RX).has_value());
+
+    auto hook = SafetyHookInline::create(target, Hook::fn, SafetyHookInline::StartDisabled);
+    ASSERT_TRUE(hook.has_value());
+    safetyhook::vm_free(*pages + page_size, page_size);
+
+    EXPECT_FALSE(hook->enable().has_value());
+    EXPECT_FALSE(safetyhook::vm_is_writable(*pages, 1));
+    safetyhook::vm_free(*pages, page_size);
+}
+#endif
 
 TEST(InlineHook, FunctionWithShortUnconditionalBranchIsHooked) {
     static SafetyHookInline* hook_ptr{};

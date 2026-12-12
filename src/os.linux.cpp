@@ -86,6 +86,8 @@ std::expected<uint32_t, OsError> vm_protect(uint8_t* address, size_t size, uint3
     size = size + static_cast<size_t>(address - addr);
 
     if (mprotect(addr, size, static_cast<int>(protect)) == -1) {
+        // If part of the range isn't mapped, `mprotect` still changes the pages before it, so put them back.
+        mprotect(addr, size, static_cast<int>(old_protect));
         return std::unexpected{OsError::FAILED_TO_PROTECT};
     }
 
