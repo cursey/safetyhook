@@ -15,8 +15,8 @@ safetyhook_enable_strict_warnings(safetyhook-test PRIVATE)
 add_test(NAME safetyhook COMMAND $<TARGET_FILE:safetyhook-test>)
 
 # This only has to link. It fails if safetyhook or Zydis isn't position independent code (#116), and `-z text` makes x86
-# fail too, where the linker would otherwise add text relocations.
-if(UNIX AND NOT BUILD_SHARED_LIBS)
+# fail too, where the linker would otherwise add text relocations. It's skipped if PIC was turned off on purpose.
+if(LINUX AND NOT BUILD_SHARED_LIBS AND (CMAKE_POSITION_INDEPENDENT_CODE OR NOT DEFINED CMAKE_POSITION_INDEPENDENT_CODE))
     add_library(safetyhook-test-shared SHARED shared_lib.cpp)
     target_link_libraries(safetyhook-test-shared PRIVATE safetyhook::safetyhook)
     target_link_options(safetyhook-test-shared PRIVATE -Wl,-z,text)
