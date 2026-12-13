@@ -2,6 +2,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdlib>
+#include <mutex>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -572,6 +573,44 @@ TEST(InlineHook, VirtualProtectIsHookedAndUnhooked) {
 
     EXPECT_EQ(protect_of(target), original_protect);
     EXPECT_NE(VirtualProtect(&protect, sizeof(protect), PAGE_READWRITE, &protect), FALSE);
+    EXPECT_EQ(calls, 0);
+}
+
+TEST(InlineHook, FunctionOnTheLockPageIsHookedAndUnhooked) {
+    static std::atomic<int> calls{};
+    calls = 0;
+
+    struct Hook {
+        static void fn(SafetyHookContext&) { ++calls; }
+    };
+
+    // With the DLL CRT, safetyhook's `std::mutex` locks through msvcp140's `_Mtx_lock`. Hooking it makes its page
+    // non-executable while the jmp is written, so nothing can lock while the pages are protected.
+#ifdef _DEBUG
+    auto* msvcp = GetModuleHandleW(L"msvcp140d.dll");
+#else
+    auto* msvcp = GetModuleHandleW(L"msvcp140.dll");
+#endif
+
+    if (msvcp == nullptr) {
+        GTEST_SKIP() << "Not using the DLL CRT.";
+    }
+
+    auto* target = reinterpret_cast<void*>(GetProcAddress(msvcp, "_Mtx_lock"));
+    ASSERT_NE(target, nullptr);
+
+    auto hook = SafetyHookMid::create(target, Hook::fn);
+    ASSERT_TRUE(hook.has_value());
+
+    std::mutex mutex;
+    mutex.lock();
+    mutex.unlock();
+    EXPECT_GT(calls, 0);
+
+    hook->reset();
+    calls = 0;
+    mutex.lock();
+    mutex.unlock();
     EXPECT_EQ(calls, 0);
 }
 
