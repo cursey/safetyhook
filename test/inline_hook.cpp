@@ -333,6 +333,46 @@ TEST(InlineHook, ThreadInRelocatedCodeIsMovedOnHookAndUnhook) {
     EXPECT_EQ(where_trap_moves(tramp, fn, tramp + 15, 1), fn + 4);
 }
 
+#if SAFETYHOOK_ARCH_X86_64
+TEST(InlineHook, ThreadInRelocatedCodeOfFarHookIsMoved) {
+    struct Hook {
+        static void SAFETYHOOK_FASTCALL fn(uintptr_t) {}
+    };
+
+    // The function is in the middle of 5 GB of reserved memory, so there's no free memory within 2 GB of it and the
+    // hook uses `ff_hook`. It copies the three `mov eax, imm32`s (at 0, 5 and 10) to fit its 14-byte jmp, and `ret` is
+    // at 15.
+    auto* reserved = static_cast<uint8_t*>(VirtualAlloc(nullptr, 5'000'000'000, MEM_RESERVE, PAGE_NOACCESS));
+    ASSERT_NE(reserved, nullptr);
+    auto* fn =
+        static_cast<uint8_t*>(VirtualAlloc(reserved + 2'500'000'000, 0x1000, MEM_COMMIT, PAGE_EXECUTE_READWRITE));
+    ASSERT_NE(fn, nullptr);
+    constexpr uint8_t code[]{0xB8, 1, 0, 0, 0, 0xB8, 2, 0, 0, 0, 0xB8, 3, 0, 0, 0, 0xC3};
+    std::copy(std::begin(code), std::end(code), fn);
+
+    // Keeps the trampoline's memory after the hook is destroyed, so it can still be called.
+    auto allocator = safetyhook::Allocator::create();
+    auto hook = SafetyHookInline::create(allocator, fn, Hook::fn);
+    ASSERT_TRUE(hook.has_value());
+    auto* tramp = hook->trampoline().data();
+    ASSERT_GT(tramp > fn ? tramp - fn : fn - tramp, 0x7FFF'FFFF);
+
+    EXPECT_EQ(where_trap_moves(fn, tramp, fn, 0), nullptr);
+    EXPECT_EQ(where_trap_moves(fn, tramp, fn + 5, 0), tramp + 5);
+    EXPECT_EQ(where_trap_moves(fn, tramp, fn + 10, 0), tramp + 10);
+
+    hook->reset();
+
+    // The jmp back to the target (at 15) is moved too.
+    EXPECT_EQ(where_trap_moves(tramp, fn, tramp, 0), fn);
+    EXPECT_EQ(where_trap_moves(tramp, fn, tramp + 5, 0), fn + 5);
+    EXPECT_EQ(where_trap_moves(tramp, fn, tramp + 10, 0), fn + 10);
+    EXPECT_EQ(where_trap_moves(tramp, fn, tramp + 15, 0), fn + 15);
+
+    VirtualFree(reserved, 0, MEM_RELEASE);
+}
+#endif
+
 TEST(InlineHook, ThreadIsNotMovedByTrapOfFreedTrampoline) {
     struct Hook {
         static void SAFETYHOOK_FASTCALL fn(uintptr_t) {}
