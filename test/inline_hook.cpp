@@ -879,6 +879,24 @@ TEST(InlineHook, HookOnPartlyFreedMemoryStaysUnwritable) {
     EXPECT_FALSE(safetyhook::vm_is_writable(*pages, 1));
     safetyhook::vm_free(*pages, page_size);
 }
+
+TEST(VmProtect, PartlyFreedRangeChangesNothing) {
+    // `mprotect` changes every mapping before the one it fails on, here an `r-x` page and an `r--` page before a freed
+    // one. Both have to keep their protection.
+    auto page_size = safetyhook::system_info().page_size;
+    auto pages = safetyhook::vm_allocate(nullptr, page_size * 3, safetyhook::VM_ACCESS_RWX);
+    ASSERT_TRUE(pages.has_value());
+    ASSERT_TRUE(safetyhook::vm_protect(*pages, page_size, safetyhook::VM_ACCESS_RX).has_value());
+    ASSERT_TRUE(safetyhook::vm_protect(*pages + page_size, page_size, safetyhook::VM_ACCESS_R).has_value());
+    safetyhook::vm_free(*pages + page_size * 2, page_size);
+
+    EXPECT_FALSE(safetyhook::vm_protect(*pages, page_size * 3, safetyhook::VM_ACCESS_RWX).has_value());
+    EXPECT_FALSE(safetyhook::vm_is_writable(*pages, 1));
+    EXPECT_TRUE(safetyhook::vm_is_executable(*pages));
+    EXPECT_FALSE(safetyhook::vm_is_writable(*pages + page_size, 1));
+    EXPECT_FALSE(safetyhook::vm_is_executable(*pages + page_size));
+    safetyhook::vm_free(*pages, page_size * 2);
+}
 #endif
 
 TEST(InlineHook, FunctionWithShortUnconditionalBranchIsHooked) {

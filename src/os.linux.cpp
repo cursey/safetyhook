@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <limits>
+#include <mutex>
 
 #include <sys/mman.h>
 #include <unistd.h>
@@ -62,39 +63,57 @@ std::expected<uint32_t, OsError> vm_protect(uint8_t* address, size_t size, VmAcc
 }
 
 std::expected<uint32_t, OsError> vm_protect(uint8_t* address, size_t size, uint32_t protect) {
-    auto mbi = vm_query(address);
-
-    if (!mbi.has_value()) {
-        return std::unexpected{OsError::FAILED_TO_PROTECT};
-    }
-
-    uint32_t old_protect = 0;
-
-    if (mbi->access.read) {
-        old_protect |= PROT_READ;
-    }
-
-    if (mbi->access.write) {
-        old_protect |= PROT_WRITE;
-    }
-
-    if (mbi->access.execute) {
-        old_protect |= PROT_EXEC;
-    }
+    struct Mapping {
+        uint8_t* start;
+        uint8_t* end;
+        uint32_t protect;
+    };
 
     auto* addr = align_down(address, static_cast<size_t>(sysconf(_SC_PAGESIZE)));
+    auto* end = address + size;
+    std::vector<Mapping> mappings{};
+    auto* next = addr;
 
-    size = size + static_cast<size_t>(address - addr);
+    // `mprotect` changes every mapping before the one it fails on. So a range that isn't fully mapped fails here,
+    // before anything changes, and each mapping's protection is kept to put it back if `mprotect` fails anyway.
+    do {
+        auto mbi = vm_query(next);
 
-    if (mprotect(addr, size, static_cast<int>(protect)) == -1) {
-        // If part of the range isn't mapped, `mprotect` still changes the pages before it, so put them back. The old
-        // protection is only known for the first mapping, so only that one is restored.
-        mprotect(
-            addr, std::min(size, static_cast<size_t>(mbi->address + mbi->size - addr)), static_cast<int>(old_protect));
+        if (!mbi.has_value() || mbi->is_free) {
+            return std::unexpected{OsError::FAILED_TO_PROTECT};
+        }
+
+        uint32_t old_protect = 0;
+
+        if (mbi->access.read) {
+            old_protect |= PROT_READ;
+        }
+
+        if (mbi->access.write) {
+            old_protect |= PROT_WRITE;
+        }
+
+        if (mbi->access.execute) {
+            old_protect |= PROT_EXEC;
+        }
+
+        auto* mapping_end = mbi->address + mbi->size;
+
+        mappings.push_back({next, std::min(end, mapping_end), old_protect});
+        next = mapping_end;
+    } while (next < end);
+
+    if (mprotect(addr, static_cast<size_t>(end - addr), static_cast<int>(protect)) == -1) {
+        for (const auto& mapping : mappings) {
+            mprotect(
+                mapping.start, static_cast<size_t>(mapping.end - mapping.start), static_cast<int>(mapping.protect));
+        }
+
         return std::unexpected{OsError::FAILED_TO_PROTECT};
     }
 
-    return old_protect;
+    // Like `VirtualProtect`, this is the old protection of the range's first page.
+    return mappings.front().protect;
 }
 
 std::expected<VmBasicInfo, OsError> vm_query(uint8_t* address) {
@@ -191,13 +210,19 @@ SystemInfo system_info() {
     return info;
 }
 
+static std::mutex protect_mutex;
+
 std::expected<void, OsError> trap_threads(uint8_t* from, size_t from_size, uint8_t* to, size_t to_size,
     [[maybe_unused]] const std::vector<std::pair<uint8_t*, uint8_t*>>& ip_map, const std::function<void()>& run_fn) {
     // Threads aren't moved on Linux, so without `run_fn` there's nothing to do (e.g. destroying a hook that isn't
-    // enabled). Changing the protections anyway could race with another thread patching the same page.
+    // enabled).
     if (!run_fn) {
         return {};
     }
+
+    // Calls can't overlap, since two on the same page would read each other's temporary protection as the old one, or
+    // restore it while the other is still writing.
+    std::scoped_lock lock{protect_mutex};
 
     auto from_protect = vm_protect(from, from_size, VM_ACCESS_RWX);
 
@@ -212,9 +237,7 @@ std::expected<void, OsError> trap_threads(uint8_t* from, size_t from_size, uint8
         return std::unexpected{to_protect.error()};
     }
 
-    if (run_fn) {
-        run_fn();
-    }
+    run_fn();
 
     [[maybe_unused]] auto restored_to = vm_protect(to, to_size, *to_protect);
     [[maybe_unused]] auto restored_from = vm_protect(from, from_size, *from_protect);
