@@ -200,10 +200,10 @@ public:
         return &search->second;
     }
 
-    bool is_trapped_page(uint8_t* address) const { return m_pages.contains(align_down(address, 0x1000)); }
+    bool is_trapped_page(uint8_t* address) const { return m_pages.contains(align_down(address, m_page_size)); }
 
-    static void add_pages(uint8_t* address, size_t size, Pages& pages) {
-        for (auto* page = align_down(address, 0x1000); page < address + size; page += 0x1000) {
+    static void add_pages(uint8_t* address, size_t size, uint32_t page_size, Pages& pages) {
+        for (auto* page = align_down(address, page_size); page < address + size; page += page_size) {
             pages.insert(page);
         }
     }
@@ -251,6 +251,8 @@ public:
 private:
     Traps m_traps;
     Pages m_pages;
+    // Read once here, so the trap handler doesn't call `GetSystemInfo`.
+    uint32_t m_page_size{system_info().page_size};
     PVOID m_trap_veh{};
 
     static bool overlaps(const TrapInfo& trap, uint8_t* address, size_t size) {
@@ -379,8 +381,8 @@ std::expected<void, OsError> trap_threads(uint8_t* from, size_t from_size, uint8
     TrapManager::Traps trap{};
     trap.emplace(from, TrapInfo{from, from_size, ip_map});
     TrapManager::Pages pages{};
-    TrapManager::add_pages(from, from_size, pages);
-    TrapManager::add_pages(to, to_size, pages);
+    TrapManager::add_pages(from, from_size, si.page_size, pages);
+    TrapManager::add_pages(to, to_size, si.page_size, pages);
     TrapManager::Traps replaced{};
 
     // Make sure we aren't working on a different address in the same memory page on a different thread. It's held from
