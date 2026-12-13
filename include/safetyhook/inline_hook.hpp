@@ -361,7 +361,7 @@ private:
     std::vector<uint8_t> m_original_bytes{};
     uintptr_t m_trampoline_size{};
     // Where `trap_threads` moves threads: each copied instruction (except the first, where the new jmp starts) to its
-    // copy when enabling, and back when disabling. The way back also covers the jumps `e9_hook` adds.
+    // copy when enabling, and back when the hook is destroyed. The way back also covers the jumps `e9_hook` adds.
     std::vector<std::pair<uint8_t*, uint8_t*>> m_ips_to_trampoline{};
     std::vector<std::pair<uint8_t*, uint8_t*>> m_ips_to_original{};
     std::recursive_mutex m_mutex{};
@@ -376,6 +376,7 @@ private:
     std::expected<void, Error> ff_hook(const std::shared_ptr<Allocator>& allocator);
 #endif
 
+    std::expected<void, Error> unhook(const std::vector<std::pair<uint8_t*, uint8_t*>>& ip_map);
     void destroy();
 };
 } // namespace safetyhook

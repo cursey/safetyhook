@@ -564,8 +564,20 @@ std::expected<void, InlineHook::Error> InlineHook::disable() {
         return {};
     }
 
-    if (auto result = trap_threads(m_trampoline.data(), m_trampoline_size, m_target, m_original_bytes.size(),
-            m_ips_to_original, [this] { std::copy(m_original_bytes.begin(), m_original_bytes.end(), m_target); });
+    // The trampoline is still valid, so a thread in it can stay there. One at its start would run the hook again if it
+    // was moved to the target and the hook was enabled before it continued.
+    return unhook({});
+}
+
+std::expected<void, InlineHook::Error> InlineHook::unhook(const std::vector<std::pair<uint8_t*, uint8_t*>>& ip_map) {
+    std::function<void()> restore{};
+
+    if (m_enabled) {
+        restore = [this] { std::copy(m_original_bytes.begin(), m_original_bytes.end(), m_target); };
+    }
+
+    if (auto result =
+            trap_threads(m_trampoline.data(), m_trampoline_size, m_target, m_original_bytes.size(), ip_map, restore);
         !result) {
         return std::unexpected{Error::failed_to_unprotect(m_target)};
     }
@@ -576,14 +588,15 @@ std::expected<void, InlineHook::Error> InlineHook::disable() {
 }
 
 void InlineHook::destroy() {
-    [[maybe_unused]] auto disable_result = disable();
-
     std::scoped_lock lock{m_mutex};
 
     if (!m_trampoline) {
         return;
     }
 
+    // The trampoline is about to be freed, so threads in it are moved to the target, even if the hook was disabled
+    // earlier.
+    [[maybe_unused]] auto unhook_result = unhook(m_ips_to_original);
     m_trampoline.free();
 }
 } // namespace safetyhook

@@ -2,6 +2,7 @@
 
 #if SAFETYHOOK_OS_LINUX
 
+#include <algorithm>
 #include <cstdio>
 #include <limits>
 
@@ -86,8 +87,10 @@ std::expected<uint32_t, OsError> vm_protect(uint8_t* address, size_t size, uint3
     size = size + static_cast<size_t>(address - addr);
 
     if (mprotect(addr, size, static_cast<int>(protect)) == -1) {
-        // If part of the range isn't mapped, `mprotect` still changes the pages before it, so put them back.
-        mprotect(addr, size, static_cast<int>(old_protect));
+        // If part of the range isn't mapped, `mprotect` still changes the pages before it, so put them back. The old
+        // protection is only known for the first mapping, so only that one is restored.
+        mprotect(
+            addr, std::min(size, static_cast<size_t>(mbi->address + mbi->size - addr)), static_cast<int>(old_protect));
         return std::unexpected{OsError::FAILED_TO_PROTECT};
     }
 
@@ -190,6 +193,12 @@ SystemInfo system_info() {
 
 std::expected<void, OsError> trap_threads(uint8_t* from, size_t from_size, uint8_t* to, size_t to_size,
     [[maybe_unused]] const std::vector<std::pair<uint8_t*, uint8_t*>>& ip_map, const std::function<void()>& run_fn) {
+    // Threads aren't moved on Linux, so without `run_fn` there's nothing to do (e.g. destroying a hook that isn't
+    // enabled). Changing the protections anyway could race with another thread patching the same page.
+    if (!run_fn) {
+        return {};
+    }
+
     auto from_protect = vm_protect(from, from_size, VM_ACCESS_RWX);
 
     if (!from_protect) {

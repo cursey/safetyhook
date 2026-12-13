@@ -179,9 +179,6 @@ public:
     // increments `patched` before it decrements `patching`.
     static std::atomic<int32_t> patching;
     static std::atomic<uint32_t> patched;
-    // The trap of the `trap_threads` call that hasn't protected its pages yet. Its map isn't used until then, since a
-    // thread moved into `to` could run it unpatched (e.g. the hook's jmp while unhooking, if protecting `from` fails).
-    static std::atomic<TrapInfo*> pending;
 
     TrapManager() { m_trap_veh = AddVectoredExceptionHandler(1, trap_handler); }
     ~TrapManager() {
@@ -211,18 +208,18 @@ public:
         }
     }
 
-    // The caller builds `trap` (one trap for `from`) and its `pages` before taking the mutex. The traps this replaces
-    // are moved to `replaced`, so `remove_trap` can put them back if the patch fails. Only map and set nodes are moved
-    // here, so nothing is allocated or freed under the mutex.
-    void add_trap(Traps& trap, Pages& pages, uint8_t* to, size_t to_size, Traps& replaced) {
+    // A page stays trapped even after its trap is replaced, so a fault there that's handled late is still resumed.
+    void trap_pages(Pages& pages) { m_pages.merge(pages); }
+
+    // The caller builds `trap` (one trap for `from`) before taking the mutex. The traps this replaces are moved to
+    // `replaced`, so `remove_trap` can put them back if the patch fails. Only map nodes are moved here, so nothing is
+    // allocated or freed under the mutex.
+    void add_trap(Traps& trap, uint8_t* to, size_t to_size, Traps& replaced) {
         auto& info = trap.begin()->second;
 
         // An older trap for the same `from` is replaced even if the overlap checks below miss it (e.g. when `from_size`
         // is 0), so the new trap can always be added.
         replaced.insert(m_traps.extract(info.from));
-
-        // A page stays trapped even after its trap is replaced, so a fault there that's handled late is still resumed.
-        m_pages.merge(pages);
 
         // Traps are kept, so a fault that's handled after `trap_threads` returns is still moved. An older trap whose
         // `from` overlaps this trap's `from` or `to` describes code that used to be there (this hook before it was
@@ -276,7 +273,7 @@ private:
 
         // A thread at an instruction in a trap's map goes where the map says, even if the page can't run anymore (e.g.
         // a trampoline whose memory was released right after it was unhooked).
-        if (auto* trap = instance->find_trap(faulting_address); trap != nullptr && trap != pending.load()) {
+        if (auto* trap = instance->find_trap(faulting_address); trap != nullptr) {
             auto* ctx = exp->ContextRecord;
 
 #if SAFETYHOOK_ARCH_X86_64
@@ -337,7 +334,6 @@ std::unique_ptr<TrapManager> TrapManager::instance;
 bool TrapManager::is_destructed = false;
 std::atomic<int32_t> TrapManager::patching = 0;
 std::atomic<uint32_t> TrapManager::patched = 0;
-std::atomic<TrapInfo*> TrapManager::pending = nullptr;
 
 void find_me() {
 }
@@ -403,18 +399,18 @@ std::expected<void, OsError> trap_threads(uint8_t* from, size_t from_size, uint8
             TrapManager::instance = std::make_unique<TrapManager>();
         }
 
-        TrapManager::pending = &trap.begin()->second;
-        TrapManager::instance->add_trap(trap, pages, to, to_size, replaced);
+        TrapManager::instance->trap_pages(pages);
         ++TrapManager::patching;
     }
+
+    auto trap_added = false;
 
     // Call this once the protections are restored.
     auto stop_patching = [&](bool failed) {
         if (trapping) {
             std::scoped_lock lock{TrapManager::mutex};
 
-            if (failed) {
-                TrapManager::pending = nullptr;
+            if (failed && trap_added) {
                 TrapManager::instance->remove_trap(from, replaced);
             }
 
@@ -431,17 +427,21 @@ std::expected<void, OsError> trap_threads(uint8_t* from, size_t from_size, uint8
         return std::unexpected{to_protect.error()};
     }
 
+    // The older traps still describe the code in `to` until it can't run (e.g. the trap from hooking, while unhooking),
+    // so they're only replaced now. Until then, a late fault there is still moved by them. From now on, a thread that
+    // faults in `from` is moved by the new trap.
+    if (trapping) {
+        std::scoped_lock lock{TrapManager::mutex};
+        TrapManager::instance->add_trap(trap, to, to_size, replaced);
+        trap_added = true;
+    }
+
     auto from_protect = vm_protect(from, from_size, new_protect);
 
     if (!from_protect) {
         [[maybe_unused]] auto restored_to = vm_protect(to, to_size, *to_protect);
         stop_patching(true);
         return std::unexpected{from_protect.error()};
-    }
-
-    // Neither range can run until `run_fn` is done with it, so threads can be moved now.
-    if (trapping) {
-        TrapManager::pending = nullptr;
     }
 
     // `vm_protect` returns the old protection of a range's first page. If `from` starts on one of `to`'s pages, that's
@@ -464,11 +464,16 @@ std::expected<void, OsError> trap_threads(uint8_t* from, size_t from_size, uint8
 }
 
 void forget_traps(uint8_t* address, size_t size) {
+    // Once `TrapManager` is destroyed, its mutex can be destroyed too.
+    if (TrapManager::is_destructed) {
+        return;
+    }
+
     // Declared before the lock, so the traps it takes are freed after it's released.
     TrapManager::Traps forgotten{};
     std::scoped_lock lock{TrapManager::mutex};
 
-    if (!TrapManager::is_destructed && TrapManager::instance != nullptr) {
+    if (TrapManager::instance != nullptr) {
         TrapManager::instance->extract_traps(address, size, forgotten);
     }
 }

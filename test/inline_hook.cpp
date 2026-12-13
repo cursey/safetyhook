@@ -306,7 +306,9 @@ TEST(InlineHook, ThreadInRelocatedCodeIsMovedOnHookAndUnhook) {
     cg.ret();
 
     auto* fn = const_cast<uint8_t*>(cg.getCode());
-    auto hook = SafetyHookInline::create(fn, Hook::fn);
+    // Keeps the trampoline's memory after the hook is destroyed, so it can still be called.
+    auto allocator = safetyhook::Allocator::create();
+    auto hook = SafetyHookInline::create(allocator, fn, Hook::fn);
     ASSERT_TRUE(hook.has_value());
     auto* tramp = hook->trampoline().data();
 
@@ -317,7 +319,12 @@ TEST(InlineHook, ThreadInRelocatedCodeIsMovedOnHookAndUnhook) {
     EXPECT_EQ(where_trap_moves(fn, tramp, fn + 2, 1), tramp + 6);
     EXPECT_EQ(where_trap_moves(fn, tramp, fn + 4, 1), tramp + 15);
 
+    // A disabled hook's trampoline is still valid, so a thread in it stays there. Destroying the hook frees it, so then
+    // every instruction is moved back.
     ASSERT_TRUE(hook->disable().has_value());
+    EXPECT_EQ(where_trap_moves(tramp, fn, tramp, 1), nullptr);
+
+    hook->reset();
 
     EXPECT_EQ(where_trap_moves(tramp, fn, tramp, 1), fn);
     EXPECT_EQ(where_trap_moves(tramp, fn, tramp + 6, 1), fn + 2);
