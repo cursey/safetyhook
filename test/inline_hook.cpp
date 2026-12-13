@@ -13,6 +13,10 @@
 
 #if SAFETYHOOK_OS_WINDOWS
 #include <windows.h>
+#elif SAFETYHOOK_OS_LINUX
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <unistd.h>
 #endif
 
 // `SAFETYHOOK_FASTCALL`, except on Linux x86, where that's empty. Passing the first argument in `ECX` there too keeps
@@ -896,6 +900,29 @@ TEST(VmProtect, PartlyFreedRangeChangesNothing) {
     EXPECT_FALSE(safetyhook::vm_is_writable(*pages + page_size, 1));
     EXPECT_FALSE(safetyhook::vm_is_executable(*pages + page_size));
     safetyhook::vm_free(*pages, page_size * 2);
+}
+
+TEST(VmProtect, FailedProtectPutsEachMappingBack) {
+    // `mprotect` can also fail partway through mapped memory, since a read-only shared file mapping can't be made
+    // writable. Here it changes an `r-x` page and an `r--` page first, and both have to get their protection back.
+    auto page_size = safetyhook::system_info().page_size;
+    auto pages = safetyhook::vm_allocate(nullptr, page_size * 3, safetyhook::VM_ACCESS_RWX);
+    ASSERT_TRUE(pages.has_value());
+    ASSERT_TRUE(safetyhook::vm_protect(*pages, page_size, safetyhook::VM_ACCESS_RX).has_value());
+    ASSERT_TRUE(safetyhook::vm_protect(*pages + page_size, page_size, safetyhook::VM_ACCESS_R).has_value());
+
+    auto fd = open("/proc/self/exe", O_RDONLY);
+    ASSERT_NE(fd, -1);
+    auto* file = mmap(*pages + page_size * 2, page_size, PROT_READ, MAP_SHARED | MAP_FIXED, fd, 0);
+    close(fd);
+    ASSERT_NE(file, MAP_FAILED);
+
+    EXPECT_FALSE(safetyhook::vm_protect(*pages, page_size * 3, safetyhook::VM_ACCESS_RWX).has_value());
+    EXPECT_FALSE(safetyhook::vm_is_writable(*pages, 1));
+    EXPECT_TRUE(safetyhook::vm_is_executable(*pages));
+    EXPECT_FALSE(safetyhook::vm_is_writable(*pages + page_size, 1));
+    EXPECT_FALSE(safetyhook::vm_is_executable(*pages + page_size));
+    safetyhook::vm_free(*pages, page_size * 3);
 }
 #endif
 
