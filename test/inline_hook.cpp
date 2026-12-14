@@ -378,6 +378,32 @@ TEST(InlineHook, ThreadInRelocatedCodeOfFarHookIsMoved) {
 }
 #endif
 
+TEST(InlineHook, DestroyingDisabledHookKeepsAnotherHooksTraps) {
+    struct Hook {
+        static void SAFETYHOOK_FASTCALL fn(uintptr_t) {}
+    };
+
+    // `xor eax, eax` is 2 bytes, so `mov eax, 42` is copied too and starts inside the jmp. `a` is disabled before `b`
+    // hooks the same target, so destroying `a` doesn't change the target and has to leave `b`'s trap alone.
+    auto* fn = static_cast<uint8_t*>(VirtualAlloc(nullptr, 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
+    ASSERT_NE(fn, nullptr);
+    constexpr uint8_t code[]{0x31, 0xC0, 0xB8, 42, 0, 0, 0, 0xC3};
+    std::copy(std::begin(code), std::end(code), fn);
+
+    auto a = SafetyHookInline::create(fn, Hook::fn);
+    ASSERT_TRUE(a.has_value());
+    ASSERT_TRUE(a->disable().has_value());
+    auto b = SafetyHookInline::create(fn, Hook::fn);
+    ASSERT_TRUE(b.has_value());
+    auto* tramp = b->trampoline().data();
+    a->reset();
+
+    EXPECT_EQ(where_trap_moves(fn, tramp, fn + 2, 0), tramp + 2);
+
+    b->reset();
+    VirtualFree(fn, 0, MEM_RELEASE);
+}
+
 TEST(InlineHook, ThreadIsNotMovedByTrapOfFreedTrampoline) {
     struct Hook {
         static void SAFETYHOOK_FASTCALL fn(uintptr_t) {}
@@ -524,8 +550,8 @@ TEST(InlineHook, LateFaultIsResumedAfterItsTrapIsReplaced) {
 
     // Like unhooking and then hooking something whose trampoline reuses the old one's memory: the second trap's `to`
     // overlaps the first trap's `from`, so it replaces that trap.
-    ASSERT_TRUE(safetyhook::trap_threads(*from, 1, *to, 1, {}, {}).has_value());
-    ASSERT_TRUE(safetyhook::trap_threads(*other, 1, *from, 1, {}, {}).has_value());
+    ASSERT_TRUE(safetyhook::trap_threads(*from, 1, *to, 1, {}, [] {}).has_value());
+    ASSERT_TRUE(safetyhook::trap_threads(*other, 1, *from, 1, {}, [] {}).has_value());
 
     // A fault from the first patch on its `to` page that's only handled now still has to be resumed.
     EXPECT_FALSE(is_passed_on(*to));
@@ -721,8 +747,8 @@ TEST(InlineHook, NewTrapReplacesOlderTrapsOverlappingItsSource) {
     // The older trap covers 16 bytes from `from`, and the code at `from + 5` is patched again. That trap describes code
     // that's being replaced, so it must not decide where a thread at `from + 5` goes.
     auto* ip = *from + 5;
-    ASSERT_TRUE(safetyhook::trap_threads(*from, 16, *old_to, 16, {{ip, *old_to}}, {}).has_value());
-    ASSERT_TRUE(safetyhook::trap_threads(ip, 5, *new_to, 16, {{ip, *new_to}}, {}).has_value());
+    ASSERT_TRUE(safetyhook::trap_threads(*from, 16, *old_to, 16, {{ip, *old_to}}, [] {}).has_value());
+    ASSERT_TRUE(safetyhook::trap_threads(ip, 5, *new_to, 16, {{ip, *new_to}}, [] {}).has_value());
 
     EXPECT_EQ(where_trap_moves(ip, *new_to, ip, 1), *new_to);
 
@@ -766,7 +792,7 @@ TEST(InlineHook, DisabledHookIsNotMovedByTrapOfFreedTrampoline) {
     auto page_size = safetyhook::system_info().page_size;
     auto scratch = safetyhook::vm_allocate(nullptr, page_size, safetyhook::VM_ACCESS_RWX);
     ASSERT_TRUE(scratch.has_value());
-    ASSERT_TRUE(safetyhook::trap_threads(*scratch, 1, freed + 0x200, 1, {}, {}).has_value());
+    ASSERT_TRUE(safetyhook::trap_threads(*scratch, 1, freed + 0x200, 1, {}, [] {}).has_value());
 
     // A thread calling `b`'s trampoline while the page is patched again has to wait there, not be sent to `a`.
     EXPECT_EQ(where_trap_moves(freed, a, freed, 1), nullptr);

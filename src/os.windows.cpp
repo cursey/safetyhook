@@ -405,7 +405,16 @@ std::expected<void, OsError> trap_threads(uint8_t* from, size_t from_size, uint8
     trap.emplace(from, TrapInfo{from, from_size, ip_map});
     TrapManager::Pages pages{};
     TrapManager::add_pages(from, from_size, si.page_size, pages);
-    TrapManager::add_pages(to, to_size, si.page_size, pages);
+
+    // Without `run_fn`, nothing is written: threads are only moved out of `from` (e.g. destroying a hook that's already
+    // disabled). The code in `to` doesn't change then, so it isn't protected, threads in it aren't held, and the traps
+    // for it are kept.
+    auto writes = static_cast<bool>(run_fn);
+
+    if (writes) {
+        TrapManager::add_pages(to, to_size, si.page_size, pages);
+    }
+
     TrapManager::Traps replaced{};
 
     // Make sure we aren't working on a different address in the same memory page on a different thread. It's held from
@@ -437,7 +446,7 @@ std::expected<void, OsError> trap_threads(uint8_t* from, size_t from_size, uint8
             std::scoped_lock lock{TrapManager::mutex};
 
             if (succeeded) {
-                TrapManager::instance->add_trap(trap, to, to_size, replaced);
+                TrapManager::instance->add_trap(trap, writes ? to : nullptr, writes ? to_size : 0, replaced);
             }
 
             TrapManager::held = nullptr;
@@ -446,8 +455,13 @@ std::expected<void, OsError> trap_threads(uint8_t* from, size_t from_size, uint8
         }
     };
 
-    // Protect `to` first: a thread trapped in `from` is moved there, and has to wait until `run_fn` is done with it.
-    auto to_protect = vm_protect(to, to_size, new_protect);
+    // Protect `to` first (if it's written): a thread trapped in `from` is moved there, and has to wait until `run_fn`
+    // is done with it.
+    std::expected<uint32_t, OsError> to_protect{0};
+
+    if (writes) {
+        to_protect = vm_protect(to, to_size, new_protect);
+    }
 
     if (!to_protect) {
         stop_patching(false);
@@ -455,7 +469,7 @@ std::expected<void, OsError> trap_threads(uint8_t* from, size_t from_size, uint8
     }
 
     // From here until `stop_patching`, threads that fault in either range wait in the trap handler.
-    TrapManager::Held held{from, from_size, to, to_size};
+    TrapManager::Held held{from, from_size, to, writes ? to_size : 0};
 
     if (trapping) {
         TrapManager::held = &held;
@@ -464,7 +478,10 @@ std::expected<void, OsError> trap_threads(uint8_t* from, size_t from_size, uint8
     auto from_protect = vm_protect(from, from_size, new_protect);
 
     if (!from_protect) {
-        [[maybe_unused]] auto restored_to = vm_protect(to, to_size, *to_protect);
+        if (writes) {
+            [[maybe_unused]] auto restored_to = vm_protect(to, to_size, *to_protect);
+        }
+
         stop_patching(false);
         return std::unexpected{from_protect.error()};
     }
@@ -473,16 +490,21 @@ std::expected<void, OsError> trap_threads(uint8_t* from, size_t from_size, uint8
     // the protection just set for `to`, so `to`'s old protection is used instead.
     auto* from_page = align_down(from, si.page_size);
     auto from_old_protect =
-        from_page >= align_down(to, si.page_size) && from_page < align_up(to + to_size, si.page_size) ? *to_protect
-                                                                                                      : *from_protect;
+        writes && from_page >= align_down(to, si.page_size) && from_page < align_up(to + to_size, si.page_size)
+            ? *to_protect
+            : *from_protect;
 
-    if (run_fn) {
+    if (writes) {
         run_fn();
     }
 
     // Restore them in reverse order, so `to`'s protection wins on pages they share.
     [[maybe_unused]] auto restored_from = vm_protect(from, from_size, from_old_protect);
-    [[maybe_unused]] auto restored_to = vm_protect(to, to_size, *to_protect);
+
+    if (writes) {
+        [[maybe_unused]] auto restored_to = vm_protect(to, to_size, *to_protect);
+    }
+
     stop_patching(true);
 
     return {};

@@ -73,7 +73,8 @@ using ThreadContext = void*;
 /// thread in `from` is moved to the address `ip_map` gives for its IP.
 /// @note Only threads that execute in the range while `run_fn` runs are held and moved. A thread that is already in
 /// `from` but doesn't run in that window (e.g. it's descheduled) isn't moved, and runs the new bytes when it continues.
-/// On Linux, threads aren't moved at all.
+/// On Linux, threads aren't moved at all. Without `run_fn`, nothing is written: only threads in `from` are moved, and
+/// `to` isn't changed.
 /// @return An error, without running `run_fn`, if either range can't be made writable (e.g. it was freed).
 std::expected<void, OsError> SAFETYHOOK_API trap_threads(uint8_t* from, size_t from_size, uint8_t* to, size_t to_size,
     const std::vector<std::pair<uint8_t*, uint8_t*>>& ip_map, const std::function<void()>& run_fn);
