@@ -5,7 +5,6 @@
 #include <algorithm>
 #include <cstdio>
 #include <limits>
-#include <mutex>
 
 #include <sys/mman.h>
 #include <unistd.h>
@@ -210,19 +209,13 @@ SystemInfo system_info() {
     return info;
 }
 
-static std::mutex protect_mutex;
-
 std::expected<void, OsError> trap_threads(uint8_t* from, size_t from_size, uint8_t* to, size_t to_size,
     [[maybe_unused]] const std::vector<std::pair<uint8_t*, uint8_t*>>& ip_map, const std::function<void()>& run_fn) {
     // Threads aren't moved on Linux, so without `run_fn` there's nothing to do (e.g. destroying a hook that isn't
-    // enabled).
+    // enabled). Changing the protections anyway could race with another thread patching the same page.
     if (!run_fn) {
         return {};
     }
-
-    // Calls can't overlap, since two on the same page would read each other's temporary protection as the old one, or
-    // restore it while the other is still writing.
-    std::scoped_lock lock{protect_mutex};
 
     auto from_protect = vm_protect(from, from_size, VM_ACCESS_RWX);
 
