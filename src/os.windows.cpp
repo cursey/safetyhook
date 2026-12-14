@@ -175,6 +175,9 @@ public:
     static std::mutex mutex;
     static std::unique_ptr<TrapManager> instance;
     static bool is_destructed;
+    // Set once `instance` is created, so `forget_traps` doesn't lock `mutex` before then (e.g. from a static destructor
+    // after `mutex` is destroyed, when no hook was ever enabled).
+    static std::atomic<bool> is_created;
     // How many `trap_threads` calls have pages protected right now, and how many have finished. A call that finishes
     // increments `patched` before it decrements `patching`.
     static std::atomic<int32_t> patching;
@@ -356,6 +359,7 @@ private:
 std::mutex TrapManager::mutex;
 std::unique_ptr<TrapManager> TrapManager::instance;
 bool TrapManager::is_destructed = false;
+std::atomic<bool> TrapManager::is_created = false;
 std::atomic<int32_t> TrapManager::patching = 0;
 std::atomic<uint32_t> TrapManager::patched = 0;
 std::atomic<const TrapManager::Held*> TrapManager::held = nullptr;
@@ -431,6 +435,7 @@ std::expected<void, OsError> trap_threads(uint8_t* from, size_t from_size, uint8
 
         if (TrapManager::instance == nullptr) {
             TrapManager::instance = std::make_unique<TrapManager>();
+            TrapManager::is_created = true;
         }
 
         // Temporary, until nothing called while pages are protected can be hooked. While safetyhook has
@@ -520,8 +525,8 @@ std::expected<void, OsError> trap_threads(uint8_t* from, size_t from_size, uint8
 }
 
 void forget_traps(uint8_t* address, size_t size) {
-    // Once `TrapManager` is destroyed, its mutex can be destroyed too.
-    if (TrapManager::is_destructed) {
+    // Without a `TrapManager` there are no traps. Once it's destroyed, its mutex can be destroyed too.
+    if (!TrapManager::is_created || TrapManager::is_destructed) {
         return;
     }
 

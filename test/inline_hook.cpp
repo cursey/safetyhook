@@ -942,6 +942,36 @@ TEST(InlineHook, HookOnFreedMemoryFailsToEnableAndDisable) {
     }
 }
 
+TEST(InlineHook, HookWithFreedTrampolineIsDisabled) {
+    struct Hook {
+        static int fn() { return 2; }
+    };
+
+    // Other code frees the hook's trampoline. No thread can run in it then, so disabling still restores the target.
+    Xbyak::CodeGenerator cg{};
+    cg.mov(eax, 1);
+    cg.ret();
+    cg.nop(10, false);
+
+    auto fn = cg.getCode<int (*)()>();
+    auto allocator = safetyhook::Allocator::create();
+    auto hook = SafetyHookInline::create(allocator, fn, Hook::fn);
+    ASSERT_TRUE(hook.has_value());
+    EXPECT_EQ(fn(), 2);
+
+    auto page_size = safetyhook::system_info().page_size;
+    auto* page = safetyhook::align_down(hook->trampoline().data(), page_size);
+#if SAFETYHOOK_OS_WINDOWS
+    ASSERT_NE(VirtualFree(page, page_size, MEM_DECOMMIT), FALSE);
+#elif SAFETYHOOK_OS_LINUX
+    ASSERT_EQ(munmap(page, page_size), 0);
+#endif
+
+    EXPECT_TRUE(hook->disable().has_value());
+    EXPECT_FALSE(hook->enabled());
+    EXPECT_EQ(fn(), 1);
+}
+
 #if SAFETYHOOK_OS_LINUX
 TEST(InlineHook, HookOnPartlyFreedMemoryStaysUnwritable) {
     struct Hook {

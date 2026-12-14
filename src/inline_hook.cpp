@@ -576,9 +576,16 @@ std::expected<void, InlineHook::Error> InlineHook::unhook(const std::vector<std:
         restore = [this] { std::copy(m_original_bytes.begin(), m_original_bytes.end(), m_target); };
     }
 
-    if (auto result =
-            trap_threads(m_trampoline.data(), m_trampoline_size, m_target, m_original_bytes.size(), ip_map, restore);
-        !result) {
+    auto result =
+        trap_threads(m_trampoline.data(), m_trampoline_size, m_target, m_original_bytes.size(), ip_map, restore);
+
+    // Other code can free the trampoline while the target is still there. No thread can run in it then, so only the
+    // target is patched. A failed `trap_threads` hasn't changed anything, so it can be called again.
+    if (!result && restore) {
+        result = trap_threads(m_target, m_original_bytes.size(), m_target, m_original_bytes.size(), {}, restore);
+    }
+
+    if (!result) {
         return std::unexpected{Error::failed_to_unprotect(m_target)};
     }
 
