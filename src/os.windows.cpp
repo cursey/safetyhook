@@ -327,8 +327,16 @@ private:
         // doesn't call anything to wait (like `SwitchToThread`), since that could be the function being patched, and
         // the call would fault and end up here again.
         while (is_held(faulting_address) || (destination != nullptr && is_held(destination))) {
+            // The call that set `held` needs the mutex to finish, so taking it back after every pause could keep that
+            // call waiting for hundreds of milliseconds. `held` is cleared in the same locked block that increments
+            // `patched`, so wait for `patched` to change first.
+            auto patched_before = patched.load();
             lock.unlock();
-            YieldProcessor();
+
+            while (patched.load() == patched_before) {
+                YieldProcessor();
+            }
+
             lock.lock();
             destination = instance->map_ip(faulting_address, ip);
         }
