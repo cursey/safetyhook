@@ -443,6 +443,33 @@ TEST(InlineHook, ThreadIsNotMovedByTrapOfFreedTrampoline) {
     EXPECT_EQ(where_trap_moves(tramp, other, tramp, 0), nullptr);
 }
 
+TEST(InlineHook, ThreadInHookOnTrampolineIsMovedAfterEnable) {
+    struct Hook {
+        static void SAFETYHOOK_FASTCALL fn(uintptr_t) {}
+    };
+
+    // `b` hooks `a`'s trampoline, then `a` is enabled. A thread that faulted at the trampoline's second instruction
+    // while `b` was enabled, and is handled now, has to be moved to `b`'s copy of it: enabling `a` doesn't change that
+    // code. Separate allocators keep the two trampolines on different pages.
+    Xbyak::CodeGenerator cg{};
+    cg.xor_(eax, eax);
+    cg.mov(eax, 42);
+    cg.ret();
+    cg.nop(10, false);
+
+    auto* fn = const_cast<uint8_t*>(cg.getCode());
+    auto a = SafetyHookInline::create(safetyhook::Allocator::create(), fn, Hook::fn, SafetyHookInline::StartDisabled);
+    ASSERT_TRUE(a.has_value());
+    auto* tramp_a = a->trampoline().data();
+
+    auto b = SafetyHookInline::create(safetyhook::Allocator::create(), tramp_a, Hook::fn);
+    ASSERT_TRUE(b.has_value());
+    auto* tramp_b = b->trampoline().data();
+    ASSERT_TRUE(a->enable().has_value());
+
+    EXPECT_EQ(where_trap_moves(tramp_a, tramp_b, tramp_a + 2, 0), tramp_b + 2);
+}
+
 TEST(InlineHook, ThreadInReleasedTrampolineIsMoved) {
     struct Hook {
         static int fn() { return 0; }
@@ -805,7 +832,11 @@ TEST(InlineHook, NewTrapReplacesOlderTrapsOverlappingItsSource) {
     auto new_to = safetyhook::vm_allocate(nullptr, page_size, safetyhook::VM_ACCESS_RWX);
     ASSERT_TRUE(from.has_value() && old_to.has_value() && new_to.has_value());
 
+    // Forget what earlier tests left on these pages (e.g. a freed trampoline's trap), like the allocator does with
+    // memory it hands out. Traps on `new_to` that send threads somewhere other than `ip` are kept, so a leftover one
+    // could decide where the thread goes.
     for (auto* page : {*from, *old_to, *new_to}) {
+        safetyhook::forget_traps(page, page_size);
         std::fill_n(page, page_size, static_cast<uint8_t>(0xC3));
     }
 

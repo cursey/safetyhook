@@ -251,17 +251,27 @@ public:
         replaced.insert(m_traps.extract(info.from));
 
         // Traps are kept, so a fault that's handled after `trap_threads` returns is still moved. An older trap whose
-        // `from` overlaps this trap's `from` or `to` describes code that used to be there (this hook before it was
-        // disabled, or a freed trampoline whose memory was reused), so it would send threads to the wrong place.
+        // `from` overlaps this trap's `from` describes code that used to be there (this hook before it was disabled),
+        // so it would send threads to the wrong place. An older trap on `to` is only replaced if it moves nothing or
+        // sends threads into `from` (this hook going the other way, which would bounce them back and forth). Any other
+        // trap there belongs to another hook on `to` (e.g. one on this hook's trampoline), and its code is still there.
+        // `forget_traps` drops a freed trampoline's traps when its memory is handed out again.
         extract_traps(info.from, info.from_size, replaced);
-        extract_traps(to, to_size, replaced);
+        extract_traps(to, to_size, replaced, info.from, info.from_size);
         m_traps.merge(trap);
     }
 
-    // Moves the traps whose `from` overlaps [address, address + size) to `out`.
-    void extract_traps(uint8_t* address, size_t size, Traps& out) {
+    // Moves the traps whose `from` overlaps [address, address + size) to `out`. With `into`, only the ones that move
+    // nothing or send a thread somewhere in [into, into + into_size).
+    void extract_traps(uint8_t* address, size_t size, Traps& out, uint8_t* into = nullptr, size_t into_size = 0) {
+        auto sends_into = [into, into_size](const TrapInfo& trap) {
+            return into == nullptr || trap.ip_map.empty() ||
+                   std::any_of(trap.ip_map.begin(), trap.ip_map.end(),
+                       [&](const auto& pair) { return pair.second >= into && pair.second < into + into_size; });
+        };
+
         for (auto it = m_traps.begin(); it != m_traps.end();) {
-            if (overlaps(it->second, address, size)) {
+            if (overlaps(it->second, address, size) && sends_into(it->second)) {
                 out.insert(m_traps.extract(it++));
             } else {
                 ++it;
