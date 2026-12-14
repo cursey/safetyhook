@@ -606,6 +606,64 @@ TEST(InlineHook, VirtualProtectIsHookedAndUnhooked) {
     EXPECT_EQ(calls, 0);
 }
 
+TEST(InlineHook, DisabledHookIsDestroyedWhileVirtualProtectIsHooked) {
+    static SafetyHookInline* vp_ptr{};
+
+    struct Hook {
+        static BOOL WINAPI vp(LPVOID address, SIZE_T size, DWORD protect, PDWORD old_protect) {
+            return vp_ptr->unsafe_stdcall<BOOL>(address, size, protect, old_protect);
+        }
+        static ULONGLONG WINAPI tick() { return 0; }
+        static void mid(SafetyHookContext&) {}
+    };
+
+    // `VirtualProtect` runs the `VirtualProtect` hook's trampoline (and a `MidHook`'s stub). Both hooks use one
+    // allocator, so the disabled hook's trampoline is on the same page, and destroying it must not protect that page.
+    for (auto mid : {false, true}) {
+        SCOPED_TRACE(mid ? "MidHook" : "InlineHook");
+        auto allocator = safetyhook::Allocator::create();
+        auto* vp = reinterpret_cast<void*>(&VirtualProtect);
+        auto hook = SafetyHookInline::create(
+            allocator, reinterpret_cast<void*>(&GetTickCount64), Hook::tick, SafetyHookInline::StartDisabled);
+        ASSERT_TRUE(hook.has_value());
+        SafetyHookInline vp_inline;
+        SafetyHookMid vp_mid;
+
+        if (mid) {
+            auto hook_result = SafetyHookMid::create(allocator, vp, Hook::mid);
+            ASSERT_TRUE(hook_result.has_value());
+            vp_mid = std::move(*hook_result);
+        } else {
+            // Assigned before it's enabled, since safetyhook calls `VirtualProtect` right after it writes the jmp.
+            auto hook_result = SafetyHookInline::create(allocator, vp, Hook::vp, SafetyHookInline::StartDisabled);
+            ASSERT_TRUE(hook_result.has_value());
+            vp_inline = std::move(*hook_result);
+            vp_ptr = &vp_inline;
+            ASSERT_TRUE(vp_inline.enable().has_value());
+            EXPECT_EQ(safetyhook::align_down(vp_inline.trampoline().data(), 0x1000),
+                safetyhook::align_down(hook->trampoline().data(), 0x1000));
+        }
+
+        std::atomic<bool> destroyed{};
+        std::thread destroying{[&] {
+            hook->reset();
+            destroyed = true;
+        }};
+
+        for (auto i = 0; i < 500 && !destroyed; ++i) {
+            std::this_thread::sleep_for(10ms);
+        }
+
+        if (!destroyed) {
+            // The destroying thread holds locks that every later test needs, so stop here.
+            ADD_FAILURE() << "Destroying the disabled hook hung";
+            std::_Exit(1);
+        }
+
+        destroying.join();
+    }
+}
+
 TEST(InlineHook, FunctionOnTheLockPageIsHookedAndUnhooked) {
     static std::atomic<int> calls{};
     calls = 0;

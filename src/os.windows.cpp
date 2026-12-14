@@ -433,6 +433,15 @@ std::expected<void, OsError> trap_threads(uint8_t* from, size_t from_size, uint8
             TrapManager::instance = std::make_unique<TrapManager>();
         }
 
+        // Temporary, until nothing called while pages are protected can be hooked. While safetyhook has
+        // `VirtualProtect` hooked, `VirtualProtect` runs that hook's trampoline (and a `MidHook`'s stub), which can
+        // share a page with `from`, and protecting it would make the next call fault on this thread forever. Nothing is
+        // written without `run_fn`, so it's skipped then, like before threads were moved out of a destroyed hook's
+        // trampoline.
+        if (!writes && TrapManager::instance->find_trap(vp_start) != nullptr) {
+            return {};
+        }
+
         TrapManager::instance->trap_pages(pages);
         ++TrapManager::patching;
     }
