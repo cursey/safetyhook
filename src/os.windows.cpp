@@ -184,9 +184,8 @@ public:
     static std::atomic<int32_t> patching;
     static std::atomic<uint32_t> patched;
 
-    // The ranges of the `trap_threads` call that's patching, set just before it protects its first page. A thread that
-    // faults in them waits until that call has restored the protections and replaced the traps, or failed. It's only
-    // read and cleared under `mutex`.
+    // The ranges of the `trap_threads` call that's patching. It's set under `mutex` before any page is protected, and a
+    // thread that faults in them waits until that call has restored the protections and replaced the traps, or failed.
     struct Held {
         uint8_t* from;
         size_t from_size;
@@ -486,6 +485,7 @@ std::expected<void, OsError> trap_threads(uint8_t* from, size_t from_size, uint8
 
     add_page_protects(from, from_size, si.page_size, to_pages, from_pages);
     TrapManager::Traps replaced{};
+    TrapManager::Held held{from, from_size, to, writes ? to_size : 0};
 
     // Make sure we aren't working on a different address in the same memory page on a different thread. It's held from
     // adding the trap until the patch is done or undone, so another call can't replace this call's trap in between.
@@ -515,6 +515,12 @@ std::expected<void, OsError> trap_threads(uint8_t* from, size_t from_size, uint8
 
         TrapManager::instance->trap_pages(pages);
         ++TrapManager::patching;
+
+        // From here until `stop_patching`, threads that fault in either range wait in the trap handler. It's set before
+        // any page is protected, since a page in both ranges is protected with `to`, and a thread that faults in `from`
+        // there would be resumed in place. It's set under the mutex, so a handler that's already deciding where a
+        // thread goes finishes before anything is patched.
+        TrapManager::held = &held;
     }
 
     // Call this once the protections are restored. Nothing can be locked while pages are protected, since the lock's
@@ -534,15 +540,6 @@ std::expected<void, OsError> trap_threads(uint8_t* from, size_t from_size, uint8
             --TrapManager::patching;
         }
     };
-
-    // From here until `stop_patching`, threads that fault in either range wait in the trap handler. It's set before any
-    // page is protected, since a page in both ranges is protected with `to`, and a thread that faults in `from` there
-    // before this would be resumed in place.
-    TrapManager::Held held{from, from_size, to, writes ? to_size : 0};
-
-    if (trapping) {
-        TrapManager::held = &held;
-    }
 
     // Protect `to` first (if it's written): a thread trapped in `from` is moved there, and has to wait until `run_fn`
     // is done with it.
