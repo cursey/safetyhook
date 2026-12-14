@@ -2,6 +2,7 @@
 
 #if SAFETYHOOK_OS_LINUX
 
+#include <algorithm>
 #include <cstdio>
 #include <limits>
 
@@ -61,35 +62,57 @@ std::expected<uint32_t, OsError> vm_protect(uint8_t* address, size_t size, VmAcc
 }
 
 std::expected<uint32_t, OsError> vm_protect(uint8_t* address, size_t size, uint32_t protect) {
-    auto mbi = vm_query(address);
-
-    if (!mbi.has_value()) {
-        return std::unexpected{OsError::FAILED_TO_PROTECT};
-    }
-
-    uint32_t old_protect = 0;
-
-    if (mbi->access.read) {
-        old_protect |= PROT_READ;
-    }
-
-    if (mbi->access.write) {
-        old_protect |= PROT_WRITE;
-    }
-
-    if (mbi->access.execute) {
-        old_protect |= PROT_EXEC;
-    }
+    struct Mapping {
+        uint8_t* start;
+        uint8_t* end;
+        uint32_t protect;
+    };
 
     auto* addr = align_down(address, static_cast<size_t>(sysconf(_SC_PAGESIZE)));
+    auto* end = address + size;
+    std::vector<Mapping> mappings{};
+    auto* next = addr;
 
-    size = size + static_cast<size_t>(address - addr);
+    // `mprotect` changes every mapping before the one it fails on. So a range that isn't fully mapped fails here,
+    // before anything changes, and each mapping's protection is kept to put it back if `mprotect` fails anyway.
+    do {
+        auto mbi = vm_query(next);
 
-    if (mprotect(addr, size, static_cast<int>(protect)) == -1) {
+        if (!mbi.has_value() || mbi->is_free) {
+            return std::unexpected{OsError::FAILED_TO_PROTECT};
+        }
+
+        uint32_t old_protect = 0;
+
+        if (mbi->access.read) {
+            old_protect |= PROT_READ;
+        }
+
+        if (mbi->access.write) {
+            old_protect |= PROT_WRITE;
+        }
+
+        if (mbi->access.execute) {
+            old_protect |= PROT_EXEC;
+        }
+
+        auto* mapping_end = mbi->address + mbi->size;
+
+        mappings.push_back({next, std::min(end, mapping_end), old_protect});
+        next = mapping_end;
+    } while (next < end);
+
+    if (mprotect(addr, static_cast<size_t>(end - addr), static_cast<int>(protect)) == -1) {
+        for (const auto& mapping : mappings) {
+            mprotect(
+                mapping.start, static_cast<size_t>(mapping.end - mapping.start), static_cast<int>(mapping.protect));
+        }
+
         return std::unexpected{OsError::FAILED_TO_PROTECT};
     }
 
-    return old_protect;
+    // Like `VirtualProtect`, this is the old protection of the range's first page.
+    return mappings.front().protect;
 }
 
 std::expected<VmBasicInfo, OsError> vm_query(uint8_t* address) {
@@ -186,13 +209,77 @@ SystemInfo system_info() {
     return info;
 }
 
-void trap_threads([[maybe_unused]] uint8_t* from, [[maybe_unused]] uint8_t* to, [[maybe_unused]] size_t len,
-    const std::function<void()>& run_fn) {
-    auto from_protect = vm_protect(from, len, VM_ACCESS_RWX).value_or(0);
-    auto to_protect = vm_protect(to, len, VM_ACCESS_RWX).value_or(0);
+// Pages and their protections from before they were changed.
+using PageProtects = std::vector<std::pair<uint8_t*, uint32_t>>;
+
+// Adds the pages of [address, address + size) that aren't in `skip`.
+static void add_page_protects(
+    uint8_t* address, size_t size, size_t page_size, const PageProtects& skip, PageProtects& pages) {
+    for (auto* page = align_down(address, page_size); page < address + size; page += page_size) {
+        if (std::none_of(skip.begin(), skip.end(), [page](const auto& pair) { return pair.first == page; })) {
+            pages.emplace_back(page, 0);
+        }
+    }
+}
+
+// Puts back the first `count` pages.
+static void restore_pages(const PageProtects& pages, size_t page_size, size_t count) {
+    for (size_t i = 0; i < count; ++i) {
+        [[maybe_unused]] auto restored = vm_protect(pages[i].first, page_size, pages[i].second);
+    }
+}
+
+// Changes each page on its own, so each one keeps its own old protection (`vm_protect` only returns the first page's
+// for a range). If a page fails, the ones before it are put back.
+static std::expected<void, OsError> protect_pages(PageProtects& pages, size_t page_size, uint32_t protect) {
+    for (size_t i = 0; i < pages.size(); ++i) {
+        auto old_protect = vm_protect(pages[i].first, page_size, protect);
+
+        if (!old_protect) {
+            restore_pages(pages, page_size, i);
+            return std::unexpected{old_protect.error()};
+        }
+
+        pages[i].second = *old_protect;
+    }
+
+    return {};
+}
+
+std::expected<void, OsError> trap_threads(uint8_t* from, size_t from_size, uint8_t* to, size_t to_size,
+    [[maybe_unused]] const std::vector<std::pair<uint8_t*, uint8_t*>>& ip_map, const std::function<void()>& run_fn) {
+    // Threads aren't moved on Linux, so without `run_fn` there's nothing to do (e.g. destroying a hook that isn't
+    // enabled). Changing the protections anyway could race with another thread patching the same page.
+    if (!run_fn) {
+        return {};
+    }
+
+    // A page in both ranges is only changed once, with `from`, so it gets its protection from before either range.
+    auto page_size = static_cast<size_t>(sysconf(_SC_PAGESIZE));
+    constexpr uint32_t rwx = PROT_READ | PROT_WRITE | PROT_EXEC;
+    PageProtects from_pages{};
+    PageProtects to_pages{};
+    add_page_protects(from, from_size, page_size, {}, from_pages);
+    add_page_protects(to, to_size, page_size, from_pages, to_pages);
+
+    if (auto protected_from = protect_pages(from_pages, page_size, rwx); !protected_from) {
+        return std::unexpected{protected_from.error()};
+    }
+
+    if (auto protected_to = protect_pages(to_pages, page_size, rwx); !protected_to) {
+        restore_pages(from_pages, page_size, from_pages.size());
+        return std::unexpected{protected_to.error()};
+    }
+
     run_fn();
-    vm_protect(to, len, to_protect);
-    vm_protect(from, len, from_protect);
+
+    restore_pages(to_pages, page_size, to_pages.size());
+    restore_pages(from_pages, page_size, from_pages.size());
+
+    return {};
+}
+
+void forget_traps([[maybe_unused]] uint8_t* address, [[maybe_unused]] size_t size) {
 }
 
 void fix_ip([[maybe_unused]] ThreadContext ctx, [[maybe_unused]] uint8_t* old_ip, [[maybe_unused]] uint8_t* new_ip) {

@@ -110,6 +110,9 @@ std::expected<Allocation, Allocator::Error> Allocator::internal_allocate_near(
 
             node->start += aligned_size;
 
+            // A trap left for older code here (e.g. a freed trampoline) would move threads running the new code.
+            forget_traps(address, aligned_size);
+
             return Allocation{shared_from_this(), address, size};
         }
     }
@@ -129,6 +132,9 @@ std::expected<Allocation, Allocator::Error> Allocator::internal_allocate_near(
     allocation->freelist = std::make_unique<FreeNode>();
     allocation->freelist->start = *allocation_address + aligned_size;
     allocation->freelist->end = *allocation_address + allocation_size;
+
+    // Same here: the memory can be at an address that held other code before.
+    forget_traps(*allocation_address, aligned_size);
 
     return Allocation{shared_from_this(), *allocation_address, size};
 }
