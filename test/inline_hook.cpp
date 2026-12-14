@@ -390,8 +390,11 @@ TEST(InlineHook, DestroyingDisabledHookKeepsAnotherHooksTraps) {
     constexpr uint8_t code[]{0x31, 0xC0, 0xB8, 42, 0, 0, 0, 0xC3};
     std::copy(std::begin(code), std::end(code), fn);
 
-    auto a = SafetyHookInline::create(fn, Hook::fn);
+    // `a` has its own allocator, so its trampoline is on another page and stays there after it's destroyed.
+    auto allocator = safetyhook::Allocator::create();
+    auto a = SafetyHookInline::create(allocator, fn, Hook::fn);
     ASSERT_TRUE(a.has_value());
+    auto* a_tramp = a->trampoline().data();
     ASSERT_TRUE(a->disable().has_value());
     auto b = SafetyHookInline::create(fn, Hook::fn);
     ASSERT_TRUE(b.has_value());
@@ -399,6 +402,10 @@ TEST(InlineHook, DestroyingDisabledHookKeepsAnotherHooksTraps) {
     a->reset();
 
     EXPECT_EQ(where_trap_moves(fn, tramp, fn + 2, 0), tramp + 2);
+
+    // A thread in `a`'s trampoline goes to the target, where `b`'s jmp covers `mov eax, 42`, so it continues in `b`'s
+    // copy of it, which jumps back to `ret` (at 7).
+    EXPECT_EQ(where_trap_moves(a_tramp, fn, a_tramp + 2, 0), fn + 7);
 
     b->reset();
     VirtualFree(fn, 0, MEM_RELEASE);

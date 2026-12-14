@@ -313,7 +313,24 @@ private:
                 trap->ip_map.begin(), trap->ip_map.end(), [ip](const auto& pair) { return pair.first == ip; });
 
             if (new_ip != trap->ip_map.end()) {
-                fix_ip(ctx, new_ip->first, new_ip->second);
+                auto* destination = new_ip->second;
+
+                // The destination can be hooked again by now (e.g. a destroyed hook's target has another hook's jmp),
+                // and it doesn't fault there if that page isn't being patched. So it goes where that hook's trap sends
+                // it, which is the same instruction in that hook's trampoline. Not while the destination is being
+                // patched, though: then that trap is about to be replaced (e.g. its hook is being destroyed and its
+                // trampoline freed), and at the destination the thread waits for the patch or runs the restored bytes.
+                if (auto* next = instance->find_trap(destination);
+                    next != nullptr && next != trap && !is_held(destination)) {
+                    auto next_ip = std::find_if(next->ip_map.begin(), next->ip_map.end(),
+                        [destination](const auto& pair) { return pair.first == destination; });
+
+                    if (next_ip != next->ip_map.end()) {
+                        destination = next_ip->second;
+                    }
+                }
+
+                fix_ip(ctx, ip, destination);
                 return EXCEPTION_CONTINUE_EXECUTION;
             }
         }
