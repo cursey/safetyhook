@@ -184,9 +184,9 @@ public:
     static std::atomic<int32_t> patching;
     static std::atomic<uint32_t> patched;
 
-    // The ranges of the `trap_threads` call that has pages protected. A thread that faults in them waits until that
-    // call has restored the protections and replaced the traps, or failed. It's set without `mutex` (the lock's own
-    // code can be on a protected page), and only read and cleared under it.
+    // The ranges of the `trap_threads` call that's patching, set just before it protects its first page. A thread that
+    // faults in them waits until that call has restored the protections and replaced the traps, or failed. It's only
+    // read and cleared under `mutex`.
     struct Held {
         uint8_t* from;
         size_t from_size;
@@ -535,18 +535,20 @@ std::expected<void, OsError> trap_threads(uint8_t* from, size_t from_size, uint8
         }
     };
 
+    // From here until `stop_patching`, threads that fault in either range wait in the trap handler. It's set before any
+    // page is protected, since a page in both ranges is protected with `to`, and a thread that faults in `from` there
+    // before this would be resumed in place.
+    TrapManager::Held held{from, from_size, to, writes ? to_size : 0};
+
+    if (trapping) {
+        TrapManager::held = &held;
+    }
+
     // Protect `to` first (if it's written): a thread trapped in `from` is moved there, and has to wait until `run_fn`
     // is done with it.
     if (auto protected_to = protect_pages(to_pages, si.page_size, new_protect); !protected_to) {
         stop_patching(false);
         return std::unexpected{protected_to.error()};
-    }
-
-    // From here until `stop_patching`, threads that fault in either range wait in the trap handler.
-    TrapManager::Held held{from, from_size, to, writes ? to_size : 0};
-
-    if (trapping) {
-        TrapManager::held = &held;
     }
 
     if (auto protected_from = protect_pages(from_pages, si.page_size, new_protect); !protected_from) {
