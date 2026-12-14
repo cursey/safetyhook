@@ -979,6 +979,36 @@ TEST(InlineHook, HookWithFreedTrampolineIsDisabled) {
     EXPECT_EQ(fn(), 1);
 }
 
+TEST(TrapThreads, EachPageGetsItsOwnProtectionBack) {
+    // `to` crosses from an RWX page into an RX page of the same allocation, like a trampoline next to its target.
+    // `from` is either on that RX page (hooking) or somewhere else (unhooking a target that crosses those pages). Each
+    // page has to get its own protection back, not the protection of the first page of a range.
+    auto page_size = safetyhook::system_info().page_size;
+    auto elsewhere = safetyhook::vm_allocate(nullptr, page_size, safetyhook::VM_ACCESS_RWX);
+    ASSERT_TRUE(elsewhere.has_value());
+
+    for (auto from_on_second_page : {true, false}) {
+        SCOPED_TRACE(from_on_second_page ? "from on the second page" : "from elsewhere");
+        auto pages = safetyhook::vm_allocate(nullptr, page_size * 2, safetyhook::VM_ACCESS_RWX);
+        ASSERT_TRUE(pages.has_value());
+        ASSERT_TRUE(safetyhook::vm_protect(*pages + page_size, page_size, safetyhook::VM_ACCESS_RX).has_value());
+
+        auto* to = *pages + page_size - 4;
+        auto* from = from_on_second_page ? *pages + page_size + 4 : *elsewhere;
+        ASSERT_TRUE(safetyhook::trap_threads(from, 4, to, 8, {}, [] {}).has_value());
+
+        auto first = safetyhook::vm_query(*pages);
+        auto second = safetyhook::vm_query(*pages + page_size);
+        ASSERT_TRUE(first.has_value());
+        ASSERT_TRUE(second.has_value());
+        EXPECT_TRUE(first->access.write && first->access.execute);
+        EXPECT_TRUE(!second->access.write && second->access.execute);
+        safetyhook::vm_free(*pages, page_size * 2);
+    }
+
+    safetyhook::vm_free(*elsewhere, page_size);
+}
+
 #if SAFETYHOOK_OS_LINUX
 TEST(InlineHook, HookOnPartlyFreedMemoryStaysUnwritable) {
     struct Hook {

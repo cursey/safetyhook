@@ -209,6 +209,43 @@ SystemInfo system_info() {
     return info;
 }
 
+// Pages and their protections from before they were changed.
+using PageProtects = std::vector<std::pair<uint8_t*, uint32_t>>;
+
+// Adds the pages of [address, address + size) that aren't in `skip`.
+static void add_page_protects(
+    uint8_t* address, size_t size, size_t page_size, const PageProtects& skip, PageProtects& pages) {
+    for (auto* page = align_down(address, page_size); page < address + size; page += page_size) {
+        if (std::none_of(skip.begin(), skip.end(), [page](const auto& pair) { return pair.first == page; })) {
+            pages.emplace_back(page, 0);
+        }
+    }
+}
+
+// Puts back the first `count` pages.
+static void restore_pages(const PageProtects& pages, size_t page_size, size_t count) {
+    for (size_t i = 0; i < count; ++i) {
+        [[maybe_unused]] auto restored = vm_protect(pages[i].first, page_size, pages[i].second);
+    }
+}
+
+// Changes each page on its own, so each one keeps its own old protection (`vm_protect` only returns the first page's
+// for a range). If a page fails, the ones before it are put back.
+static std::expected<void, OsError> protect_pages(PageProtects& pages, size_t page_size, uint32_t protect) {
+    for (size_t i = 0; i < pages.size(); ++i) {
+        auto old_protect = vm_protect(pages[i].first, page_size, protect);
+
+        if (!old_protect) {
+            restore_pages(pages, page_size, i);
+            return std::unexpected{old_protect.error()};
+        }
+
+        pages[i].second = *old_protect;
+    }
+
+    return {};
+}
+
 std::expected<void, OsError> trap_threads(uint8_t* from, size_t from_size, uint8_t* to, size_t to_size,
     [[maybe_unused]] const std::vector<std::pair<uint8_t*, uint8_t*>>& ip_map, const std::function<void()>& run_fn) {
     // Threads aren't moved on Linux, so without `run_fn` there's nothing to do (e.g. destroying a hook that isn't
@@ -217,23 +254,27 @@ std::expected<void, OsError> trap_threads(uint8_t* from, size_t from_size, uint8
         return {};
     }
 
-    auto from_protect = vm_protect(from, from_size, VM_ACCESS_RWX);
+    // A page in both ranges is only changed once, with `from`, so it gets its protection from before either range.
+    auto page_size = static_cast<size_t>(sysconf(_SC_PAGESIZE));
+    constexpr uint32_t rwx = PROT_READ | PROT_WRITE | PROT_EXEC;
+    PageProtects from_pages{};
+    PageProtects to_pages{};
+    add_page_protects(from, from_size, page_size, {}, from_pages);
+    add_page_protects(to, to_size, page_size, from_pages, to_pages);
 
-    if (!from_protect) {
-        return std::unexpected{from_protect.error()};
+    if (auto protected_from = protect_pages(from_pages, page_size, rwx); !protected_from) {
+        return std::unexpected{protected_from.error()};
     }
 
-    auto to_protect = vm_protect(to, to_size, VM_ACCESS_RWX);
-
-    if (!to_protect) {
-        [[maybe_unused]] auto restored_from = vm_protect(from, from_size, *from_protect);
-        return std::unexpected{to_protect.error()};
+    if (auto protected_to = protect_pages(to_pages, page_size, rwx); !protected_to) {
+        restore_pages(from_pages, page_size, from_pages.size());
+        return std::unexpected{protected_to.error()};
     }
 
     run_fn();
 
-    [[maybe_unused]] auto restored_to = vm_protect(to, to_size, *to_protect);
-    [[maybe_unused]] auto restored_from = vm_protect(from, from_size, *from_protect);
+    restore_pages(to_pages, page_size, to_pages.size());
+    restore_pages(from_pages, page_size, from_pages.size());
 
     return {};
 }
