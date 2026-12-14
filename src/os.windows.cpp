@@ -216,6 +216,20 @@ public:
         return &search->second;
     }
 
+    // Where the trap at `address` sends a thread whose IP is `ip`, or null if `ip` isn't in that trap's map.
+    uint8_t* map_ip(uint8_t* address, uint8_t* ip) {
+        auto* trap = find_trap(address);
+
+        if (trap == nullptr) {
+            return nullptr;
+        }
+
+        auto pair =
+            std::find_if(trap->ip_map.begin(), trap->ip_map.end(), [ip](const auto& pair) { return pair.first == ip; });
+
+        return pair != trap->ip_map.end() ? pair->second : nullptr;
+    }
+
     bool is_trapped_page(uint8_t* address) const { return m_pages.contains(align_down(address, m_page_size)); }
 
     static void add_pages(uint8_t* address, size_t size, uint32_t page_size, Pages& pages) {
@@ -286,54 +300,42 @@ private:
 
         auto* faulting_address = reinterpret_cast<uint8_t*>(exp->ExceptionRecord->ExceptionInformation[1]);
         auto resumable = can_resume(faulting_address);
-        std::unique_lock lock{mutex};
+        auto* ctx = exp->ContextRecord;
 
-        // While a `trap_threads` call has its ranges protected, it isn't known yet if the traps will be replaced.
-        // Moving the thread by the older traps or the new one could be wrong, and resuming it in place could let it
-        // run there after the patch is done without being moved. So it waits, without the mutex. It doesn't call
-        // anything to wait (like `SwitchToThread`), since that could be the function being patched, and the call
-        // would fault and end up here again.
-        while (is_held(faulting_address)) {
+#if SAFETYHOOK_ARCH_X86_64
+        auto* ip = reinterpret_cast<uint8_t*>(ctx->Rip);
+#elif SAFETYHOOK_ARCH_X86_32
+        auto* ip = reinterpret_cast<uint8_t*>(ctx->Eip);
+#endif
+
+        std::unique_lock lock{mutex};
+        auto* destination = instance->map_ip(faulting_address, ip);
+
+        // While a `trap_threads` call has its ranges protected, it isn't known yet if the traps will be replaced. That
+        // goes for where the thread is and for where a trap would send it (e.g. another hook on the same target is
+        // being enabled or destroyed). Moving it by the older traps could be wrong, and resuming it in place could let
+        // it run there after the patch is done without being moved. So it waits without the mutex and looks again. It
+        // doesn't call anything to wait (like `SwitchToThread`), since that could be the function being patched, and
+        // the call would fault and end up here again.
+        while (is_held(faulting_address) || (destination != nullptr && is_held(destination))) {
             lock.unlock();
             YieldProcessor();
             lock.lock();
+            destination = instance->map_ip(faulting_address, ip);
         }
 
         // A thread at an instruction in a trap's map goes where the map says, even if the page can't run anymore (e.g.
         // a trampoline whose memory was released right after it was unhooked).
-        if (auto* trap = instance->find_trap(faulting_address); trap != nullptr) {
-            auto* ctx = exp->ContextRecord;
-
-#if SAFETYHOOK_ARCH_X86_64
-            auto* ip = reinterpret_cast<uint8_t*>(ctx->Rip);
-#elif SAFETYHOOK_ARCH_X86_32
-            auto* ip = reinterpret_cast<uint8_t*>(ctx->Eip);
-#endif
-
-            auto new_ip = std::find_if(
-                trap->ip_map.begin(), trap->ip_map.end(), [ip](const auto& pair) { return pair.first == ip; });
-
-            if (new_ip != trap->ip_map.end()) {
-                auto* destination = new_ip->second;
-
-                // The destination can be hooked again by now (e.g. a destroyed hook's target has another hook's jmp),
-                // and it doesn't fault there if that page isn't being patched. So it goes where that hook's trap sends
-                // it, which is the same instruction in that hook's trampoline. Not while the destination is being
-                // patched, though: then that trap is about to be replaced (e.g. its hook is being destroyed and its
-                // trampoline freed), and at the destination the thread waits for the patch or runs the restored bytes.
-                if (auto* next = instance->find_trap(destination);
-                    next != nullptr && next != trap && !is_held(destination)) {
-                    auto next_ip = std::find_if(next->ip_map.begin(), next->ip_map.end(),
-                        [destination](const auto& pair) { return pair.first == destination; });
-
-                    if (next_ip != next->ip_map.end()) {
-                        destination = next_ip->second;
-                    }
-                }
-
-                fix_ip(ctx, ip, destination);
-                return EXCEPTION_CONTINUE_EXECUTION;
+        if (destination != nullptr) {
+            // The destination can be hooked by another hook by now (e.g. a destroyed hook's target has another hook's
+            // jmp), and it doesn't fault there if that page isn't being patched. So it goes on to where that hook's
+            // trap sends it, which is the same instruction in that hook's trampoline.
+            if (auto* next = instance->map_ip(destination, destination); next != nullptr) {
+                destination = next;
             }
+
+            fix_ip(ctx, ip, destination);
+            return EXCEPTION_CONTINUE_EXECUTION;
         }
 
         // Any other IP on a trapped page (e.g. the middle of an instruction) stays where it is: the thread faults again
