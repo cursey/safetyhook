@@ -4,7 +4,9 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstring>
 #include <limits>
+#include <optional>
 
 #include <sys/mman.h>
 #include <unistd.h>
@@ -33,6 +35,12 @@ std::expected<uint8_t*, OsError> vm_allocate(uint8_t* address, size_t size, VmAc
     auto* result = mmap(address, size, prot, flags, -1, 0);
 
     if (result == MAP_FAILED) {
+        return std::unexpected{OsError::FAILED_TO_ALLOCATE};
+    }
+
+    // Without `MAP_FIXED`, `mmap` treats `address` as a hint and maps somewhere else if that range is taken.
+    if (address != nullptr && result != address) {
+        munmap(result, size);
         return std::unexpected{OsError::FAILED_TO_ALLOCATE};
     }
 
@@ -96,7 +104,8 @@ std::expected<uint32_t, OsError> vm_protect(uint8_t* address, size_t size, uint3
             old_protect |= PROT_EXEC;
         }
 
-        auto* mapping_end = mbi->address + mbi->size;
+        // `size` runs from the queried page (`next`) to the end of the mapping.
+        auto* mapping_end = next + mbi->size;
 
         mappings.push_back({next, std::min(end, mapping_end), old_protect});
         next = mapping_end;
@@ -122,57 +131,57 @@ std::expected<VmBasicInfo, OsError> vm_query(uint8_t* address) {
         return std::unexpected{OsError::FAILED_TO_QUERY};
     }
 
+    // Match `VirtualQuery` on Windows: `address` is the start of a mapping, or the queried page for free memory, and
+    // `size` runs from the queried page to the end of the region.
+    const auto si = system_info();
+    const auto queried_address = reinterpret_cast<unsigned long>(address);
+    const auto queried_page = align_down(queried_address, si.page_size);
+    auto last_end = reinterpret_cast<unsigned long>(si.min_address); // End of the previous mapping.
+    std::optional<VmBasicInfo> info{};
     char line[512];
-    unsigned long start;
-    unsigned long end;
-    char perms[5];
-    unsigned long offset;
-    unsigned int dev_major;
-    unsigned int dev_minor;
-    unsigned long inode;
-    char path[256];
-    unsigned long last_end =
-        reinterpret_cast<unsigned long>(system_info().min_address); // Track the end address of the last mapping.
-    auto addr = reinterpret_cast<unsigned long>(address);
-    std::optional<VmBasicInfo> info = std::nullopt;
+    bool at_line_start = true;
 
     while (fgets(line, sizeof(line), maps) != nullptr) {
-        path[0] = '\0';
+        // `fgets` splits a line longer than `line` (a long path) into pieces. Only the first has the address range.
+        const bool is_line_start = at_line_start;
+        at_line_start = std::strchr(line, '\n') != nullptr;
 
-        if (sscanf(line, "%lx-%lx %4s %lx %x:%x %lu %255[^\n]", &start, &end, perms, &offset, &dev_major, &dev_minor,
-                &inode, path) < 7) {
+        unsigned long start{};
+        unsigned long end{};
+        char perms[5]{};
+
+        if (!is_line_start || sscanf(line, "%lx-%lx %4s", &start, &end, perms) != 3) {
             continue;
         }
 
-        if (last_end < start && addr >= last_end && addr < start) {
-            info = std::make_optional<VmBasicInfo>(
-                {reinterpret_cast<uint8_t*>(last_end), start - last_end, VmAccess{}, true});
+        if (queried_address < start) {
+            if (queried_address >= last_end) {
+                info = VmBasicInfo{reinterpret_cast<uint8_t*>(queried_page), start - queried_page, VmAccess{}, true};
+            }
 
             break;
         }
 
         last_end = end;
 
-        if (addr >= start && addr < end) {
-            info = std::make_optional<VmBasicInfo>({reinterpret_cast<uint8_t*>(start), end - start, VmAccess{}, false});
-
-            if (perms[0] == 'r') {
-                info->access.read = true;
-            }
-
-            if (perms[1] == 'w') {
-                info->access.write = true;
-            }
-
-            if (perms[2] == 'x') {
-                info->access.execute = true;
-            }
-
+        if (queried_address < end) {
+            VmAccess access{};
+            access.read = perms[0] == 'r';
+            access.write = perms[1] == 'w';
+            access.execute = perms[2] == 'x';
+            info = VmBasicInfo{reinterpret_cast<uint8_t*>(start), end - queried_page, access, false};
             break;
         }
     }
 
     fclose(maps);
+
+    // Memory above the last mapping is free.
+    const auto max_address = reinterpret_cast<unsigned long>(si.max_address);
+
+    if (!info.has_value() && queried_address >= last_end && queried_address < max_address) {
+        info = VmBasicInfo{reinterpret_cast<uint8_t*>(queried_page), max_address - queried_page, VmAccess{}, true};
+    }
 
     if (!info.has_value()) {
         return std::unexpected{OsError::FAILED_TO_QUERY};
@@ -181,12 +190,39 @@ std::expected<VmBasicInfo, OsError> vm_query(uint8_t* address) {
     return info.value();
 }
 
-bool vm_is_readable(uint8_t* address, [[maybe_unused]] size_t size) {
-    return vm_query(address).value_or(VmBasicInfo{}).access.read;
+// Checks every region in `[address, address + size)`, like `IsBadReadPtr` on Windows. A `size` of 0 checks the page
+// `address` is on.
+template <typename HasAccess> static bool vm_range_has_access(uint8_t* address, size_t size, HasAccess has_access) {
+    const auto start = reinterpret_cast<uintptr_t>(address);
+    const auto last_byte = start + (size == 0 ? 0 : size - 1);
+
+    if (last_byte < start) { // The range wraps around the end of the address space.
+        return false;
+    }
+
+    const auto page_size = system_info().page_size;
+    auto next = start;
+
+    while (next <= last_byte) {
+        const auto info = vm_query(reinterpret_cast<uint8_t*>(next));
+
+        if (!info.has_value() || !has_access(info->access)) {
+            return false;
+        }
+
+        // `size` runs from the queried page to the end of the region, so this is the start of the next region.
+        next = align_down(next, page_size) + info->size;
+    }
+
+    return true;
 }
 
-bool vm_is_writable(uint8_t* address, [[maybe_unused]] size_t size) {
-    return vm_query(address).value_or(VmBasicInfo{}).access.write;
+bool vm_is_readable(uint8_t* address, size_t size) {
+    return vm_range_has_access(address, size, [](const VmAccess& access) { return access.read; });
+}
+
+bool vm_is_writable(uint8_t* address, size_t size) {
+    return vm_range_has_access(address, size, [](const VmAccess& access) { return access.write; });
 }
 
 bool vm_is_executable(uint8_t* address) {

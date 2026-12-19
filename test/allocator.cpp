@@ -78,3 +78,89 @@ TEST(Allocator, AllocateNearUsesAlignedBlockInsideUnalignedFreeRegion) {
     VirtualFree(high, 0, MEM_RELEASE);
 }
 #endif
+
+#if SAFETYHOOK_OS_LINUX
+#include <sys/mman.h>
+
+// glibc before 2.28 has no `MAP_FIXED_NOREPLACE`. Kernels before 4.17 ignore the flag, so the tests below skip there.
+#ifndef MAP_FIXED_NOREPLACE
+#define MAP_FIXED_NOREPLACE 0x100000
+#endif
+
+namespace {
+// Maps `PROT_NONE` pages at a fixed low address and unmaps a hole in them. The address is far from where the kernel
+// puts a mapping when it ignores an `mmap` hint, so a block placed outside the hole is easy to spot.
+class PagesWithHole {
+public:
+    PagesWithHole(size_t pages, size_t hole_at, size_t hole_pages) {
+        constexpr uintptr_t address = 0x20000000;
+        const auto page_size = safetyhook::system_info().page_size;
+        m_size = pages * page_size;
+        auto* mapped = mmap(reinterpret_cast<void*>(address), m_size, PROT_NONE,
+            MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+
+        if (mapped == MAP_FAILED) {
+            return;
+        }
+
+        if (mapped != reinterpret_cast<void*>(address)) { // Kernels before 4.17 ignore `MAP_FIXED_NOREPLACE`.
+            munmap(mapped, m_size);
+            return;
+        }
+
+        m_base = static_cast<uint8_t*>(mapped);
+        hole = m_base + hole_at * page_size;
+        munmap(hole, hole_pages * page_size);
+    }
+
+    ~PagesWithHole() {
+        if (m_base != nullptr) {
+            munmap(m_base, m_size);
+        }
+    }
+
+    PagesWithHole(const PagesWithHole&) = delete;
+    PagesWithHole& operator=(const PagesWithHole&) = delete;
+
+    uint8_t* hole{}; // Null if the address range wasn't available.
+
+private:
+    uint8_t* m_base{};
+    size_t m_size{};
+};
+} // namespace
+
+// The block fits in the free region, but not at the queried address, so it has to start lower in the region.
+TEST(Allocator, AllocateNearPlacesMultiPageBlockInsideFreeRegion) {
+    const auto page_size = safetyhook::system_info().page_size;
+    PagesWithHole pages{10, 2, 4}; // 2 mapped pages, a 4-page hole, 4 mapped pages.
+
+    if (pages.hole == nullptr) {
+        GTEST_SKIP() << "address range not available";
+    }
+
+    const auto allocator = safetyhook::Allocator::create();
+    const auto allocation = allocator->allocate_near({pages.hole + 2 * page_size}, 3 * page_size, 1024 * 1024);
+
+    ASSERT_TRUE(allocation.has_value());
+    EXPECT_GE(allocation->data(), pages.hole);
+    EXPECT_LE(allocation->data(), pages.hole + page_size);
+}
+
+// Searching forwards from inside a mapping must not step past the free region right after it.
+TEST(Allocator, AllocateNearFindsFreeRegionAfterMapping) {
+    const auto page_size = safetyhook::system_info().page_size;
+    PagesWithHole pages{92, 40, 2}; // 40 mapped pages, a 2-page hole, 50 mapped pages.
+
+    if (pages.hole == nullptr) {
+        GTEST_SKIP() << "address range not available";
+    }
+
+    const auto allocator = safetyhook::Allocator::create();
+    const auto allocation = allocator->allocate_near({pages.hole - 2 * page_size}, 16, 16 * page_size);
+
+    ASSERT_TRUE(allocation.has_value());
+    EXPECT_EQ(allocation->data(), pages.hole);
+}
+
+#endif
