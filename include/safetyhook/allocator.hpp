@@ -126,7 +126,7 @@ private:
 
     static void combine_adjacent_freenodes(Memory& memory);
     [[nodiscard]] static std::expected<uint8_t*, Error> allocate_nearby_memory(
-        const std::vector<uint8_t*>& desired_addresses, size_t size, size_t max_distance);
+        const std::vector<uint8_t*>& desired_addresses, size_t size, size_t used_size, size_t max_distance);
     [[nodiscard]] static bool in_range(
         uint8_t* address, const std::vector<uint8_t*>& desired_addresses, size_t max_distance);
 };

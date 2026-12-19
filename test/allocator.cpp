@@ -45,6 +45,23 @@ TEST(Allocator, FreeListIsKeptAfterItsFirstNodeIsUsedUp) {
     EXPECT_EQ(third_allocation->address(), second_allocation_address);
 }
 
+// The end of an allocation has to be in range too, or the rel32s in a trampoline there wouldn't reach.
+TEST(Allocator, AllocateNearChecksTheEndOfTheAllocation) {
+    const auto allocator = safetyhook::Allocator::create();
+    const auto first_allocation = allocator->allocate(64);
+    ASSERT_TRUE(first_allocation.has_value());
+
+    // The free space after `first_allocation` starts 64 bytes away, but ends 128 bytes away.
+    EXPECT_FALSE(allocator->allocate_near({first_allocation->data()}, 64, 80).has_value());
+
+    // Same for a new block: free memory starts 16 bytes after the desired address, and ends past 32.
+    const auto granularity = safetyhook::system_info().allocation_granularity;
+    const auto free_block = safetyhook::vm_allocate(nullptr, granularity, safetyhook::VM_ACCESS_RW);
+    ASSERT_TRUE(free_block.has_value());
+    safetyhook::vm_free(*free_block, granularity);
+    EXPECT_FALSE(allocator->allocate_near({*free_block - 16}, 64, 32).has_value());
+}
+
 TEST(Allocator, DestroyingAllocatorReleasesMemory) {
     uint8_t* address = nullptr;
 

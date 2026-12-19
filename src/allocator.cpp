@@ -103,8 +103,10 @@ std::expected<Allocation, Allocator::Error> Allocator::internal_allocate_near(
 
             const auto address = node->start;
 
-            // Close enough?
-            if (!in_range(address, desired_addresses, max_distance)) {
+            // Close enough? Both ends are checked, since the trampoline's code at either end can use a rel32 to reach
+            // the desired addresses.
+            if (!in_range(address, desired_addresses, max_distance) ||
+                !in_range(address + aligned_size, desired_addresses, max_distance)) {
                 continue;
             }
 
@@ -119,7 +121,7 @@ std::expected<Allocation, Allocator::Error> Allocator::internal_allocate_near(
 
     // If we didn't find a free block, we need to allocate a new one.
     auto allocation_size = align_up(aligned_size, system_info().allocation_granularity);
-    auto allocation_address = allocate_nearby_memory(desired_addresses, allocation_size, max_distance);
+    auto allocation_address = allocate_nearby_memory(desired_addresses, allocation_size, aligned_size, max_distance);
 
     if (!allocation_address) {
         return std::unexpected{allocation_address.error()};
@@ -191,7 +193,7 @@ void Allocator::combine_adjacent_freenodes(Memory& memory) {
 }
 
 std::expected<uint8_t*, Allocator::Error> Allocator::allocate_nearby_memory(
-    const std::vector<uint8_t*>& desired_addresses, size_t size, size_t max_distance) {
+    const std::vector<uint8_t*>& desired_addresses, size_t size, size_t used_size, size_t max_distance) {
     if (desired_addresses.empty()) {
         if (auto result = vm_allocate(nullptr, size, VM_ACCESS_RWX)) {
             return result.value();
@@ -201,7 +203,8 @@ std::expected<uint8_t*, Allocator::Error> Allocator::allocate_nearby_memory(
     }
 
     auto attempt_allocation = [&](uint8_t* p) -> uint8_t* {
-        if (!in_range(p, desired_addresses, max_distance)) {
+        if (!in_range(p, desired_addresses, max_distance) ||
+            !in_range(p + used_size, desired_addresses, max_distance)) {
             return nullptr;
         }
 
