@@ -51,6 +51,7 @@ export {
     using safetyhook::vm_query;
     using safetyhook::VmAccess;
     using safetyhook::VmBasicInfo;
+    using safetyhook::VmProtection;
 
     // utility.hpp
     using safetyhook::address_cast;

@@ -57,3 +57,39 @@ TEST(Os, AccessChecksCoverTheWholeRange) {
 
     unmap_two_pages(first_page, page_size);
 }
+
+// Each page gets its own protection back, not the first page's.
+TEST(Os, ProtectionIsKeptForEachPage) {
+    const auto page_size = safetyhook::system_info().page_size;
+    auto* first_page = map_two_pages(page_size);
+    ASSERT_NE(first_page, nullptr);
+    auto* second_page = first_page + page_size;
+    ASSERT_TRUE(safetyhook::vm_protect(second_page, page_size, safetyhook::VM_ACCESS_R).has_value());
+
+    const auto old_protections = safetyhook::vm_protect(first_page + 8, page_size, safetyhook::VM_ACCESS_RWX);
+    ASSERT_TRUE(old_protections.has_value());
+    ASSERT_EQ(old_protections->size(), 2u);
+    EXPECT_EQ((*old_protections)[0].address, first_page);
+    EXPECT_EQ((*old_protections)[1].address, second_page);
+    EXPECT_TRUE(safetyhook::vm_is_writable(first_page, 2 * page_size));
+
+    for (const auto& old_protection : *old_protections) {
+        ASSERT_TRUE(
+            safetyhook::vm_protect(old_protection.address, old_protection.size, old_protection.protect).has_value());
+    }
+
+    EXPECT_TRUE(safetyhook::vm_is_writable(first_page, page_size));
+    EXPECT_FALSE(safetyhook::vm_is_writable(second_page, 1));
+
+    {
+        const auto unprotected = safetyhook::unprotect(first_page, 2 * page_size);
+        ASSERT_TRUE(unprotected.has_value());
+        EXPECT_TRUE(safetyhook::vm_is_writable(first_page, 2 * page_size));
+    }
+
+    EXPECT_TRUE(safetyhook::vm_is_writable(first_page, page_size));
+    EXPECT_FALSE(safetyhook::vm_is_writable(second_page, 1));
+    EXPECT_TRUE(safetyhook::vm_is_readable(second_page, 1));
+
+    unmap_two_pages(first_page, page_size);
+}

@@ -49,10 +49,25 @@ struct VmBasicInfo {
     bool is_free;
 };
 
+/// @brief A run of pages and their protection from before `vm_protect` changed it, in the OS's own format (`PAGE_*` or
+/// `PROT_*`).
+struct VmProtection {
+    uint8_t* address;
+    size_t size;
+    uint32_t protect;
+};
+
 std::expected<uint8_t*, OsError> SAFETYHOOK_API vm_allocate(uint8_t* address, size_t size, VmAccess access);
 void SAFETYHOOK_API vm_free(uint8_t* address, size_t size);
-std::expected<uint32_t, OsError> SAFETYHOOK_API vm_protect(uint8_t* address, size_t size, VmAccess access);
-std::expected<uint32_t, OsError> SAFETYHOOK_API vm_protect(uint8_t* address, size_t size, uint32_t access);
+
+/// @brief Changes the protection of every page in [address, address + size).
+/// @return The old protection of every page, as a list of page runs that each had one protection (on Windows, one entry
+/// per page). Each run can be put back with `vm_protect(old.address, old.size, old.protect)`. If a page can't be
+/// changed, nothing is left changed and an error is returned.
+std::expected<std::vector<VmProtection>, OsError> SAFETYHOOK_API vm_protect(
+    uint8_t* address, size_t size, VmAccess access);
+std::expected<std::vector<VmProtection>, OsError> SAFETYHOOK_API vm_protect(
+    uint8_t* address, size_t size, uint32_t access);
 std::expected<VmBasicInfo, OsError> SAFETYHOOK_API vm_query(uint8_t* address);
 bool SAFETYHOOK_API vm_is_readable(uint8_t* address, size_t size);
 bool SAFETYHOOK_API vm_is_writable(uint8_t* address, size_t size);

@@ -51,7 +51,7 @@ void vm_free(uint8_t* address, size_t size) {
     munmap(address, size);
 }
 
-std::expected<uint32_t, OsError> vm_protect(uint8_t* address, size_t size, VmAccess access) {
+std::expected<std::vector<VmProtection>, OsError> vm_protect(uint8_t* address, size_t size, VmAccess access) {
     int prot = 0;
 
     if (access == VM_ACCESS_R) {
@@ -69,22 +69,17 @@ std::expected<uint32_t, OsError> vm_protect(uint8_t* address, size_t size, VmAcc
     return vm_protect(address, size, prot);
 }
 
-std::expected<uint32_t, OsError> vm_protect(uint8_t* address, size_t size, uint32_t protect) {
-    struct Mapping {
-        uint8_t* start;
-        uint8_t* end;
-        uint32_t protect;
-    };
-
-    auto* addr = align_down(address, static_cast<size_t>(sysconf(_SC_PAGESIZE)));
-    auto* end = address + size;
-    std::vector<Mapping> mappings{};
-    auto* next = addr;
+std::expected<std::vector<VmProtection>, OsError> vm_protect(uint8_t* address, size_t size, uint32_t protect) {
+    const auto page_size = system_info().page_size;
+    auto* start = align_down(address, page_size);
+    auto* end = align_up(address + size, page_size);
+    std::vector<VmProtection> old_protections{};
+    auto* next = start;
 
     // `mprotect` changes every mapping before the one it fails on. So a range that isn't fully mapped fails here,
     // before anything changes, and each mapping's protection is kept to put it back if `mprotect` fails anyway.
-    do {
-        auto mbi = vm_query(next);
+    while (next < end) {
+        const auto mbi = vm_query(next);
 
         if (!mbi.has_value() || mbi->is_free) {
             return std::unexpected{OsError::FAILED_TO_PROTECT};
@@ -105,23 +100,20 @@ std::expected<uint32_t, OsError> vm_protect(uint8_t* address, size_t size, uint3
         }
 
         // `size` runs from the queried page (`next`) to the end of the mapping.
-        auto* mapping_end = next + mbi->size;
-
-        mappings.push_back({next, std::min(end, mapping_end), old_protect});
+        auto* mapping_end = std::min(end, next + mbi->size);
+        old_protections.push_back({next, static_cast<size_t>(mapping_end - next), old_protect});
         next = mapping_end;
-    } while (next < end);
+    }
 
-    if (mprotect(addr, static_cast<size_t>(end - addr), static_cast<int>(protect)) == -1) {
-        for (const auto& mapping : mappings) {
-            mprotect(
-                mapping.start, static_cast<size_t>(mapping.end - mapping.start), static_cast<int>(mapping.protect));
+    if (mprotect(start, static_cast<size_t>(end - start), static_cast<int>(protect)) == -1) {
+        for (const auto& old_protection : old_protections) {
+            mprotect(old_protection.address, old_protection.size, static_cast<int>(old_protection.protect));
         }
 
         return std::unexpected{OsError::FAILED_TO_PROTECT};
     }
 
-    // Like `VirtualProtect`, this is the old protection of the range's first page.
-    return mappings.front().protect;
+    return old_protections;
 }
 
 std::expected<VmBasicInfo, OsError> vm_query(uint8_t* address) {
@@ -245,41 +237,12 @@ SystemInfo system_info() {
     return info;
 }
 
-// Pages and their protections from before they were changed.
-using PageProtects = std::vector<std::pair<uint8_t*, uint32_t>>;
-
-// Adds the pages of [address, address + size) that aren't in `skip`.
-static void add_page_protects(
-    uint8_t* address, size_t size, size_t page_size, const PageProtects& skip, PageProtects& pages) {
-    for (auto* page = align_down(address, page_size); page < address + size; page += page_size) {
-        if (std::none_of(skip.begin(), skip.end(), [page](const auto& pair) { return pair.first == page; })) {
-            pages.emplace_back(page, 0);
-        }
+// Puts back what `vm_protect` returned.
+static void restore_protections(const std::vector<VmProtection>& old_protections) {
+    for (const auto& old_protection : old_protections) {
+        [[maybe_unused]] auto restored =
+            vm_protect(old_protection.address, old_protection.size, old_protection.protect);
     }
-}
-
-// Puts back the first `count` pages.
-static void restore_pages(const PageProtects& pages, size_t page_size, size_t count) {
-    for (size_t i = 0; i < count; ++i) {
-        [[maybe_unused]] auto restored = vm_protect(pages[i].first, page_size, pages[i].second);
-    }
-}
-
-// Changes each page on its own, so each one keeps its own old protection (`vm_protect` only returns the first page's
-// for a range). If a page fails, the ones before it are put back.
-static std::expected<void, OsError> protect_pages(PageProtects& pages, size_t page_size, uint32_t protect) {
-    for (size_t i = 0; i < pages.size(); ++i) {
-        auto old_protect = vm_protect(pages[i].first, page_size, protect);
-
-        if (!old_protect) {
-            restore_pages(pages, page_size, i);
-            return std::unexpected{old_protect.error()};
-        }
-
-        pages[i].second = *old_protect;
-    }
-
-    return {};
 }
 
 std::expected<void, OsError> trap_threads(uint8_t* from, size_t from_size, uint8_t* to, size_t to_size,
@@ -290,27 +253,25 @@ std::expected<void, OsError> trap_threads(uint8_t* from, size_t from_size, uint8
         return {};
     }
 
-    // A page in both ranges is only changed once, with `from`, so it gets its protection from before either range.
-    auto page_size = static_cast<size_t>(sysconf(_SC_PAGESIZE));
+    // `to` is put back first, so a page in both ranges ends up with its protection from before either.
     constexpr uint32_t rwx = PROT_READ | PROT_WRITE | PROT_EXEC;
-    PageProtects from_pages{};
-    PageProtects to_pages{};
-    add_page_protects(from, from_size, page_size, {}, from_pages);
-    add_page_protects(to, to_size, page_size, from_pages, to_pages);
+    const auto from_protections = vm_protect(from, from_size, rwx);
 
-    if (auto protected_from = protect_pages(from_pages, page_size, rwx); !protected_from) {
-        return std::unexpected{protected_from.error()};
+    if (!from_protections.has_value()) {
+        return std::unexpected{from_protections.error()};
     }
 
-    if (auto protected_to = protect_pages(to_pages, page_size, rwx); !protected_to) {
-        restore_pages(from_pages, page_size, from_pages.size());
-        return std::unexpected{protected_to.error()};
+    const auto to_protections = vm_protect(to, to_size, rwx);
+
+    if (!to_protections.has_value()) {
+        restore_protections(from_protections.value());
+        return std::unexpected{to_protections.error()};
     }
 
     run_fn();
 
-    restore_pages(to_pages, page_size, to_pages.size());
-    restore_pages(from_pages, page_size, from_pages.size());
+    restore_protections(to_protections.value());
+    restore_protections(from_protections.value());
 
     return {};
 }
