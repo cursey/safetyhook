@@ -144,7 +144,7 @@ void Allocator::internal_free(uint8_t* address, size_t size) {
     size = align_up(size, 2);
 
     for (const auto& allocation : m_memory) {
-        if (allocation->address > address || allocation->address + allocation->size < address) {
+        if (address < allocation->address || address >= allocation->address + allocation->size) {
             continue;
         }
 
@@ -178,7 +178,8 @@ void Allocator::internal_free(uint8_t* address, size_t size) {
 
 void Allocator::combine_adjacent_freenodes(Memory& memory) {
     for (auto prev = memory.freelist.get(), node = prev; node != nullptr; node = node->next.get()) {
-        if (prev->end == node->start) {
+        // `prev` starts out as `node`, and an empty node's end is its own start, so it would be merged with itself.
+        if (prev != node && prev->end == node->start) {
             prev->end = node->end;
             prev->next.swap(node->next);
             node->next.reset();

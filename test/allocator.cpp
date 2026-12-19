@@ -26,6 +26,25 @@ TEST(Allocator, AllocatorReusesFreedMemory) {
     EXPECT_EQ(fourth_allocation->address(), third_allocation->address() + 64);
 }
 
+TEST(Allocator, FreeListIsKeptAfterItsFirstNodeIsUsedUp) {
+    const auto allocator = safetyhook::Allocator::create();
+    auto first_allocation = allocator->allocate(24);
+    auto second_allocation = allocator->allocate(24);
+    ASSERT_TRUE(first_allocation.has_value() && second_allocation.has_value());
+    const auto second_allocation_address = second_allocation->address();
+
+    // Allocating what was just freed uses up the first free node, so it stays in the list with no room left.
+    first_allocation->free();
+    first_allocation = allocator->allocate(24);
+    ASSERT_TRUE(first_allocation.has_value());
+
+    // Freeing `second_allocation` must keep the free space after it, instead of dropping it and taking a new block.
+    second_allocation->free();
+    const auto third_allocation = allocator->allocate(24);
+    ASSERT_TRUE(third_allocation.has_value());
+    EXPECT_EQ(third_allocation->address(), second_allocation_address);
+}
+
 TEST(Allocator, DestroyingAllocatorReleasesMemory) {
     uint8_t* address = nullptr;
 
@@ -163,4 +182,37 @@ TEST(Allocator, AllocateNearFindsFreeRegionAfterMapping) {
     EXPECT_EQ(allocation->data(), pages.hole);
 }
 
+// Memory freed at the start of a block must go back to that block, even when another block ends right there.
+TEST(Allocator, FreeReturnsMemoryToAdjacentBlock) {
+    const auto page_size = safetyhook::system_info().page_size;
+    PagesWithHole pages{10, 2, 2}; // 2 mapped pages, a 2-page hole, 6 mapped pages.
+
+    if (pages.hole == nullptr) {
+        GTEST_SKIP() << "address range not available";
+    }
+
+    const auto allocator = safetyhook::Allocator::create();
+    const std::vector<uint8_t*> desired_addresses{pages.hole};
+    const auto max_distance = 2 * page_size;
+
+    // Fills the first page of the hole, so the next allocation maps a second block right after it.
+    const auto first_allocation = allocator->allocate_near(desired_addresses, page_size, max_distance);
+    ASSERT_TRUE(first_allocation.has_value());
+    ASSERT_EQ(first_allocation->data(), pages.hole);
+
+    auto* second_block = pages.hole + page_size;
+    auto second_allocation = allocator->allocate_near(desired_addresses, 64, max_distance);
+    auto third_allocation = allocator->allocate_near(desired_addresses, 64, max_distance);
+    ASSERT_TRUE(second_allocation.has_value() && third_allocation.has_value());
+    ASSERT_EQ(second_allocation->data(), second_block);
+    ASSERT_EQ(third_allocation->data(), second_block + 64);
+
+    second_allocation->free();
+    third_allocation->free();
+
+    // The second block is whole again, and there is no room left to map another one.
+    const auto fourth_allocation = allocator->allocate_near(desired_addresses, page_size, max_distance);
+    ASSERT_TRUE(fourth_allocation.has_value());
+    EXPECT_EQ(fourth_allocation->data(), second_block);
+}
 #endif
