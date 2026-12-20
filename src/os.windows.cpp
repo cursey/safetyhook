@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <atomic>
+#include <limits>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -72,9 +73,9 @@ std::expected<std::vector<VmProtection>, OsError> vm_protect(uint8_t* address, s
     return vm_protect(address, size, protect);
 }
 
-// `VirtualProtect` only returns the old protection of a range's first page, so `vm_protect` and `trap_threads` change
-// each page on its own. The list of pages is made before anything is protected, since `trap_threads` can't allocate
-// while pages are protected (the heap can be hooked too).
+// `VirtualProtect` only returns the old protection of a range's first page, so each page is changed on its own.
+// `trap_threads` lists its pages before anything is protected, since it can't allocate while pages are protected (the
+// heap can be hooked too).
 static std::vector<VmProtection> pages_of(uint8_t* address, size_t size, size_t page_size) {
     std::vector<VmProtection> pages{};
 
@@ -110,10 +111,24 @@ static std::expected<void, OsError> protect_pages(std::vector<VmProtection>& pag
 }
 
 std::expected<std::vector<VmProtection>, OsError> vm_protect(uint8_t* address, size_t size, uint32_t protect) {
-    auto pages = pages_of(address, size, system_info().page_size);
+    if (size > std::numeric_limits<uintptr_t>::max() - reinterpret_cast<uintptr_t>(address)) {
+        return std::unexpected{OsError::FAILED_TO_PROTECT};
+    }
 
-    if (auto protected_pages = protect_pages(pages, protect); !protected_pages) {
-        return std::unexpected{protected_pages.error()};
+    // Pages are changed as they're listed, so a range that isn't mapped fails at its first bad page instead of after
+    // listing all of it.
+    const auto page_size = system_info().page_size;
+    std::vector<VmProtection> pages{};
+
+    for (auto* page = align_down(address, page_size); page < address + size; page += page_size) {
+        DWORD old_protect = 0;
+
+        if (VirtualProtect(page, page_size, protect, &old_protect) == FALSE) {
+            restore_pages(pages, pages.size());
+            return std::unexpected{OsError::FAILED_TO_PROTECT};
+        }
+
+        pages.push_back({page, page_size, old_protect});
     }
 
     return pages;
@@ -445,6 +460,11 @@ static std::mutex virtual_protect_mutex;
 
 std::expected<void, OsError> trap_threads(uint8_t* from, size_t from_size, uint8_t* to, size_t to_size,
     const std::vector<std::pair<uint8_t*, uint8_t*>>& ip_map, const std::function<void()>& run_fn) {
+    if (from_size > std::numeric_limits<uintptr_t>::max() - reinterpret_cast<uintptr_t>(from) ||
+        to_size > std::numeric_limits<uintptr_t>::max() - reinterpret_cast<uintptr_t>(to)) {
+        return std::unexpected{OsError::FAILED_TO_PROTECT};
+    }
+
     MEMORY_BASIC_INFORMATION find_me_mbi{};
     MEMORY_BASIC_INFORMATION from_mbi{};
     MEMORY_BASIC_INFORMATION to_mbi{};

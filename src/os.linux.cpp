@@ -70,9 +70,19 @@ std::expected<std::vector<VmProtection>, OsError> vm_protect(uint8_t* address, s
 }
 
 std::expected<std::vector<VmProtection>, OsError> vm_protect(uint8_t* address, size_t size, uint32_t protect) {
+    if (size > std::numeric_limits<uintptr_t>::max() - reinterpret_cast<uintptr_t>(address)) {
+        return std::unexpected{OsError::FAILED_TO_PROTECT};
+    }
+
     const auto page_size = system_info().page_size;
     auto* start = align_down(address, page_size);
     auto* end = align_up(address + size, page_size);
+
+    // Rounding up to the page wrapped around the end of the address space.
+    if (end < address + size) {
+        return std::unexpected{OsError::FAILED_TO_PROTECT};
+    }
+
     std::vector<VmProtection> old_protections{};
     auto* next = start;
 
@@ -188,7 +198,8 @@ template <typename HasAccess> static bool vm_range_has_access(uint8_t* address, 
     const auto start = reinterpret_cast<uintptr_t>(address);
     const auto last_byte = start + (size == 0 ? 0 : size - 1);
 
-    if (last_byte < start) { // The range wraps around the end of the address space.
+    // The range wraps around the end of the address space.
+    if (last_byte < start) {
         return false;
     }
 
@@ -247,6 +258,11 @@ static void restore_protections(const std::vector<VmProtection>& old_protections
 
 std::expected<void, OsError> trap_threads(uint8_t* from, size_t from_size, uint8_t* to, size_t to_size,
     [[maybe_unused]] const std::vector<std::pair<uint8_t*, uint8_t*>>& ip_map, const std::function<void()>& run_fn) {
+    if (from_size > std::numeric_limits<uintptr_t>::max() - reinterpret_cast<uintptr_t>(from) ||
+        to_size > std::numeric_limits<uintptr_t>::max() - reinterpret_cast<uintptr_t>(to)) {
+        return std::unexpected{OsError::FAILED_TO_PROTECT};
+    }
+
     // Threads aren't moved on Linux, so without `run_fn` there's nothing to do (e.g. destroying a hook that isn't
     // enabled). Changing the protections anyway could race with another thread patching the same page.
     if (!run_fn) {

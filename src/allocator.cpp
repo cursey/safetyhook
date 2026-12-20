@@ -234,8 +234,7 @@ std::expected<uint8_t*, Allocator::Error> Allocator::allocate_nearby_memory(
     VmBasicInfo mbi{};
 
     // Search backwards from the desired_address.
-    for (auto p = desired_address; p > search_start && in_range(p, desired_addresses, max_distance);
-        p = align_down(mbi.address - 1, si.allocation_granularity)) {
+    for (auto p = desired_address; p > search_start && in_range(p, desired_addresses, max_distance);) {
         auto result = vm_query(p);
 
         if (!result) {
@@ -244,13 +243,26 @@ std::expected<uint8_t*, Allocator::Error> Allocator::allocate_nearby_memory(
 
         mbi = result.value();
 
-        if (!mbi.is_free || mbi.size < size) {
-            continue;
+        if (mbi.is_free) {
+            if (mbi.size < size) {
+                // `mbi.size` runs from `p` to the end of the free region. Try the highest start whose block ends there
+                // next. If that's below the region, the query there lands on what comes before it.
+                auto* region_end = p + mbi.size;
+
+                if (static_cast<size_t>(region_end - search_start) <= size) {
+                    break;
+                }
+
+                p = align_down(region_end - size, si.allocation_granularity);
+                continue;
+            }
+
+            if (auto allocation_address = attempt_allocation(p); allocation_address != nullptr) {
+                return allocation_address;
+            }
         }
 
-        if (auto allocation_address = attempt_allocation(p); allocation_address != nullptr) {
-            return allocation_address;
-        }
+        p = align_down(mbi.address - 1, si.allocation_granularity);
     }
 
     // Search forwards from the desired_address.

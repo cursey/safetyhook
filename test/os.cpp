@@ -93,3 +93,22 @@ TEST(Os, ProtectionIsKeptForEachPage) {
 
     unmap_two_pages(first_page, page_size);
 }
+
+// A range that runs past the end of the address space, or isn't mapped, fails and leaves the pages as they were.
+TEST(Os, ProtectingAnInvalidRangeFails) {
+    const auto page_size = safetyhook::system_info().page_size;
+    auto* first_page = map_two_pages(page_size);
+    ASSERT_NE(first_page, nullptr);
+    const auto max_address = reinterpret_cast<uintptr_t>(safetyhook::system_info().max_address);
+    const auto to_max_address = max_address - reinterpret_cast<uintptr_t>(first_page);
+
+    EXPECT_FALSE(safetyhook::vm_protect(first_page, SIZE_MAX, safetyhook::VM_ACCESS_RWX).has_value());
+    EXPECT_FALSE(safetyhook::vm_protect(first_page, to_max_address, safetyhook::VM_ACCESS_RWX).has_value());
+    EXPECT_FALSE(safetyhook::trap_threads(first_page, SIZE_MAX, first_page, 1, {}, [] {}).has_value());
+    EXPECT_FALSE(safetyhook::trap_threads(first_page, 1, first_page, SIZE_MAX, {}, [] {}).has_value());
+    EXPECT_TRUE(safetyhook::vm_is_writable(first_page, 2 * page_size));
+    EXPECT_FALSE(safetyhook::vm_is_executable(first_page));
+    EXPECT_FALSE(safetyhook::vm_is_executable(first_page + page_size));
+
+    unmap_two_pages(first_page, page_size);
+}
