@@ -91,7 +91,7 @@ using ThreadContext = void*;
 /// `from` but doesn't run in that window (e.g. it's descheduled) isn't moved, and runs the new bytes when it continues.
 /// On Linux, threads aren't moved at all. Without `run_fn`, nothing is written: only threads in `from` are moved, and
 /// `to` isn't changed.
-/// @note `run_fn` should only write the new bytes. On Windows, both ranges are usually not executable while it runs, so
+/// @note `run_fn` should only write the new bytes. On Windows, both ranges usually aren't executable while it runs, so
 /// it must not run code in either range or call anything that does (e.g. a lock or the heap, if their code is there):
 /// this thread would fault and wait for its own patch forever. It also must not throw or call `trap_threads`. The trap
 /// for `from` stays after this returns, so a fault there that's handled late is still moved. Call `forget_traps` once

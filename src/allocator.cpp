@@ -250,9 +250,9 @@ std::expected<uint8_t*, Allocator::Error> Allocator::allocate_nearby_memory(
     auto* highest_start = align_down(reinterpret_cast<uint8_t*>(highest_end - used_size), si.allocation_granularity);
     VmBasicInfo mbi{};
 
-    // Search backwards from the desired_address.
+    // Search backwards from the desired_address. `search_start` itself can be the only start that fits.
     for (auto p = std::min(desired_address, highest_start);
-        p > search_start && in_range(p, desired_addresses, max_distance);) {
+        p >= search_start && in_range(p, desired_addresses, max_distance);) {
         auto result = vm_query(p);
 
         if (!result) {
@@ -267,7 +267,7 @@ std::expected<uint8_t*, Allocator::Error> Allocator::allocate_nearby_memory(
                 // next. If that's below the region, the query there lands on what comes before it.
                 auto* region_end = p + mbi.size;
 
-                if (static_cast<size_t>(region_end - search_start) <= size) {
+                if (static_cast<size_t>(region_end - search_start) < size) {
                     break;
                 }
 

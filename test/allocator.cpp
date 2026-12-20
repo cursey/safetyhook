@@ -62,6 +62,35 @@ TEST(Allocator, AllocateNearChecksTheEndOfTheAllocation) {
     EXPECT_FALSE(allocator->allocate_near({*free_block - 16}, 64, 32).has_value());
 }
 
+// A block that only fits at the lowest address in range is still found, both straight away and after the search skips
+// a free region that's too small.
+TEST(Allocator, AllocateNearFindsABlockAtTheEdgeOfTheRange) {
+    const auto granularity = safetyhook::system_info().allocation_granularity;
+    const auto hole = safetyhook::vm_allocate(nullptr, 4 * granularity, safetyhook::VM_ACCESS_RW);
+    ASSERT_TRUE(hole.has_value());
+    safetyhook::vm_free(*hole, 4 * granularity);
+    auto* desired_address = *hole + 2 * granularity;
+
+    // Within `granularity` of `desired_address`, the only start where `2 * granularity` bytes fit is
+    // `desired_address - granularity`. The allocator is destroyed afterwards, so its block is free again.
+    {
+        const auto allocator = safetyhook::Allocator::create();
+        const auto first_allocation = allocator->allocate_near({desired_address}, 2 * granularity, granularity);
+        ASSERT_TRUE(first_allocation.has_value());
+        EXPECT_EQ(first_allocation->data(), desired_address - granularity);
+    }
+
+    // With memory mapped from `desired_address` on, the free region below it is too small at first, and the block only
+    // fits exactly at `desired_address - 2 * granularity`.
+    const auto allocator = safetyhook::Allocator::create();
+    const auto mapped = safetyhook::vm_allocate(desired_address, 2 * granularity, safetyhook::VM_ACCESS_RW);
+    ASSERT_TRUE(mapped.has_value());
+    const auto second_allocation = allocator->allocate_near({desired_address}, 2 * granularity, 2 * granularity);
+    safetyhook::vm_free(*mapped, 2 * granularity);
+    ASSERT_TRUE(second_allocation.has_value());
+    EXPECT_EQ(second_allocation->data(), desired_address - 2 * granularity);
+}
+
 TEST(Allocator, DestroyingAllocatorReleasesMemory) {
     uint8_t* address = nullptr;
 
