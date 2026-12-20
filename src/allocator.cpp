@@ -103,8 +103,10 @@ std::expected<Allocation, Allocator::Error> Allocator::internal_allocate_near(
 
             const auto address = node->start;
 
-            // Close enough?
-            if (!in_range(address, desired_addresses, max_distance)) {
+            // Close enough? Both ends are checked, since the trampoline's code at either end can use a rel32 to reach
+            // the desired addresses.
+            if (!in_range(address, desired_addresses, max_distance) ||
+                !in_range(address + aligned_size, desired_addresses, max_distance)) {
                 continue;
             }
 
@@ -119,7 +121,7 @@ std::expected<Allocation, Allocator::Error> Allocator::internal_allocate_near(
 
     // If we didn't find a free block, we need to allocate a new one.
     auto allocation_size = align_up(aligned_size, system_info().allocation_granularity);
-    auto allocation_address = allocate_nearby_memory(desired_addresses, allocation_size, max_distance);
+    auto allocation_address = allocate_nearby_memory(desired_addresses, allocation_size, aligned_size, max_distance);
 
     if (!allocation_address) {
         return std::unexpected{allocation_address.error()};
@@ -144,7 +146,7 @@ void Allocator::internal_free(uint8_t* address, size_t size) {
     size = align_up(size, 2);
 
     for (const auto& allocation : m_memory) {
-        if (allocation->address > address || allocation->address + allocation->size < address) {
+        if (address < allocation->address || address >= allocation->address + allocation->size) {
             continue;
         }
 
@@ -178,7 +180,8 @@ void Allocator::internal_free(uint8_t* address, size_t size) {
 
 void Allocator::combine_adjacent_freenodes(Memory& memory) {
     for (auto prev = memory.freelist.get(), node = prev; node != nullptr; node = node->next.get()) {
-        if (prev->end == node->start) {
+        // `prev` starts out as `node`, and an empty node's end is its own start, so it would be merged with itself.
+        if (prev != node && prev->end == node->start) {
             prev->end = node->end;
             prev->next.swap(node->next);
             node->next.reset();
@@ -190,7 +193,7 @@ void Allocator::combine_adjacent_freenodes(Memory& memory) {
 }
 
 std::expected<uint8_t*, Allocator::Error> Allocator::allocate_nearby_memory(
-    const std::vector<uint8_t*>& desired_addresses, size_t size, size_t max_distance) {
+    const std::vector<uint8_t*>& desired_addresses, size_t size, size_t used_size, size_t max_distance) {
     if (desired_addresses.empty()) {
         if (auto result = vm_allocate(nullptr, size, VM_ACCESS_RWX)) {
             return result.value();
@@ -200,7 +203,8 @@ std::expected<uint8_t*, Allocator::Error> Allocator::allocate_nearby_memory(
     }
 
     auto attempt_allocation = [&](uint8_t* p) -> uint8_t* {
-        if (!in_range(p, desired_addresses, max_distance)) {
+        if (!in_range(p, desired_addresses, max_distance) ||
+            !in_range(p + used_size, desired_addresses, max_distance)) {
             return nullptr;
         }
 
@@ -227,11 +231,28 @@ std::expected<uint8_t*, Allocator::Error> Allocator::allocate_nearby_memory(
     search_start = std::max(search_start, si.min_address);
     search_end = std::min(search_end, si.max_address);
     desired_address = align_up(desired_address, si.allocation_granularity);
+
+    // The highest start whose first `used_size` bytes end in range of every desired address. Nothing above it can be
+    // used, so neither search looks there.
+    auto highest_end = std::numeric_limits<uintptr_t>::max();
+
+    for (auto* address : desired_addresses) {
+        const auto value = reinterpret_cast<uintptr_t>(address);
+        highest_end = std::min(highest_end, max_distance > std::numeric_limits<uintptr_t>::max() - value
+                                                ? std::numeric_limits<uintptr_t>::max()
+                                                : value + max_distance);
+    }
+
+    if (highest_end < used_size) {
+        return std::unexpected{Error::NO_MEMORY_IN_RANGE};
+    }
+
+    auto* highest_start = align_down(reinterpret_cast<uint8_t*>(highest_end - used_size), si.allocation_granularity);
     VmBasicInfo mbi{};
 
-    // Search backwards from the desired_address.
-    for (auto p = desired_address; p > search_start && in_range(p, desired_addresses, max_distance);
-        p = align_down(mbi.address - 1, si.allocation_granularity)) {
+    // Search backwards from the desired_address. `search_start` itself can be the only start that fits.
+    for (auto p = std::min(desired_address, highest_start);
+        p >= search_start && in_range(p, desired_addresses, max_distance);) {
         auto result = vm_query(p);
 
         if (!result) {
@@ -240,17 +261,30 @@ std::expected<uint8_t*, Allocator::Error> Allocator::allocate_nearby_memory(
 
         mbi = result.value();
 
-        if (!mbi.is_free || mbi.size < size) {
-            continue;
+        if (mbi.is_free) {
+            if (mbi.size < size) {
+                // `mbi.size` runs from `p` to the end of the free region. Try the highest start whose block ends there
+                // next. If that's below the region, the query there lands on what comes before it.
+                auto* region_end = p + mbi.size;
+
+                if (static_cast<size_t>(region_end - search_start) < size) {
+                    break;
+                }
+
+                p = align_down(region_end - size, si.allocation_granularity);
+                continue;
+            }
+
+            if (auto allocation_address = attempt_allocation(p); allocation_address != nullptr) {
+                return allocation_address;
+            }
         }
 
-        if (auto allocation_address = attempt_allocation(p); allocation_address != nullptr) {
-            return allocation_address;
-        }
+        p = align_down(mbi.address - 1, si.allocation_granularity);
     }
 
     // Search forwards from the desired_address.
-    for (auto p = desired_address; p < search_end && in_range(p, desired_addresses, max_distance);
+    for (auto p = desired_address; p < search_end && p <= highest_start && in_range(p, desired_addresses, max_distance);
         p += align_up(mbi.size, si.allocation_granularity)) {
         auto result = vm_query(p);
 

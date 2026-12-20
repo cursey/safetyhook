@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <atomic>
+#include <limits>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -54,7 +55,7 @@ void vm_free(uint8_t* address, [[maybe_unused]] size_t size) {
     VirtualFree(address, 0, MEM_RELEASE);
 }
 
-std::expected<uint32_t, OsError> vm_protect(uint8_t* address, size_t size, VmAccess access) {
+std::expected<std::vector<VmProtection>, OsError> vm_protect(uint8_t* address, size_t size, VmAccess access) {
     DWORD protect = 0;
 
     if (access == VM_ACCESS_R) {
@@ -72,14 +73,78 @@ std::expected<uint32_t, OsError> vm_protect(uint8_t* address, size_t size, VmAcc
     return vm_protect(address, size, protect);
 }
 
-std::expected<uint32_t, OsError> vm_protect(uint8_t* address, size_t size, uint32_t protect) {
-    DWORD old_protect = 0;
+// Fails for an empty range or one that runs past the end of the address space, like `VirtualProtect` does for an empty
+// one.
+static bool is_valid_range(uint8_t* address, size_t size) {
+    return size != 0 && size <= std::numeric_limits<uintptr_t>::max() - reinterpret_cast<uintptr_t>(address);
+}
 
-    if (VirtualProtect(address, size, protect, &old_protect) == FALSE) {
+// `VirtualProtect` only returns the old protection of a range's first page, so each page is changed on its own. The
+// pages are listed before any of them is protected, since nothing can allocate while they are (the heap's code can be
+// on one of them). Each region is checked before its pages are listed, so a range that isn't mapped fails at its first
+// bad region instead of after listing all of it.
+static std::expected<std::vector<VmProtection>, OsError> pages_of(uint8_t* address, size_t size, size_t page_size) {
+    std::vector<VmProtection> pages{};
+    auto* page = align_down(address, page_size);
+    auto* end = address + size;
+
+    while (page < end) {
+        MEMORY_BASIC_INFORMATION mbi{};
+
+        if (VirtualQuery(page, &mbi, sizeof(mbi)) == 0 || mbi.State != MEM_COMMIT) {
+            return std::unexpected{OsError::FAILED_TO_PROTECT};
+        }
+
+        auto* region_end = static_cast<uint8_t*>(mbi.BaseAddress) + mbi.RegionSize;
+
+        for (; page < end && page < region_end; page += page_size) {
+            pages.push_back({page, page_size, 0});
+        }
+    }
+
+    return pages;
+}
+
+// Puts back the first `count` pages.
+static void restore_pages(const std::vector<VmProtection>& pages, size_t count) {
+    for (size_t i = 0; i < count; ++i) {
+        DWORD old_protect = 0;
+        VirtualProtect(pages[i].address, pages[i].size, pages[i].protect, &old_protect);
+    }
+}
+
+// Gives each page `protect` and keeps its old protection. If a page fails, the ones before it are put back.
+static std::expected<void, OsError> protect_pages(std::vector<VmProtection>& pages, uint32_t protect) {
+    for (size_t i = 0; i < pages.size(); ++i) {
+        DWORD old_protect = 0;
+
+        if (VirtualProtect(pages[i].address, pages[i].size, protect, &old_protect) == FALSE) {
+            restore_pages(pages, i);
+            return std::unexpected{OsError::FAILED_TO_PROTECT};
+        }
+
+        pages[i].protect = old_protect;
+    }
+
+    return {};
+}
+
+std::expected<std::vector<VmProtection>, OsError> vm_protect(uint8_t* address, size_t size, uint32_t protect) {
+    if (!is_valid_range(address, size)) {
         return std::unexpected{OsError::FAILED_TO_PROTECT};
     }
 
-    return old_protect;
+    auto pages = pages_of(address, size, system_info().page_size);
+
+    if (!pages.has_value()) {
+        return std::unexpected{pages.error()};
+    }
+
+    if (auto protected_pages = protect_pages(pages.value(), protect); !protected_pages.has_value()) {
+        return std::unexpected{protected_pages.error()};
+    }
+
+    return pages;
 }
 
 std::expected<VmBasicInfo, OsError> vm_query(uint8_t* address) {
@@ -230,12 +295,6 @@ public:
     }
 
     bool is_trapped_page(uint8_t* address) const { return m_pages.contains(align_down(address, m_page_size)); }
-
-    static void add_pages(uint8_t* address, size_t size, uint32_t page_size, Pages& pages) {
-        for (auto* page = align_down(address, page_size); page < address + size; page += page_size) {
-            pages.insert(page);
-        }
-    }
 
     // A page stays trapped even after its trap is replaced, so a fault there that's handled late is still resumed.
     void trap_pages(Pages& pages) { m_pages.merge(pages); }
@@ -406,45 +465,12 @@ void find_me() {
 
 static std::mutex virtual_protect_mutex;
 
-// Pages and their protections from before they were changed.
-using PageProtects = std::vector<std::pair<uint8_t*, uint32_t>>;
-
-// Adds the pages of [address, address + size) that aren't in `skip`.
-static void add_page_protects(
-    uint8_t* address, size_t size, size_t page_size, const PageProtects& skip, PageProtects& pages) {
-    for (auto* page = align_down(address, page_size); page < address + size; page += page_size) {
-        if (std::none_of(skip.begin(), skip.end(), [page](const auto& pair) { return pair.first == page; })) {
-            pages.emplace_back(page, 0);
-        }
-    }
-}
-
-// Puts back the first `count` pages.
-static void restore_pages(const PageProtects& pages, size_t page_size, size_t count) {
-    for (size_t i = 0; i < count; ++i) {
-        [[maybe_unused]] auto restored = vm_protect(pages[i].first, page_size, pages[i].second);
-    }
-}
-
-// Changes each page on its own, so each one keeps its own old protection (`VirtualProtect` only returns the first
-// page's for a range). If a page fails, the ones before it are put back.
-static std::expected<void, OsError> protect_pages(PageProtects& pages, size_t page_size, uint32_t protect) {
-    for (size_t i = 0; i < pages.size(); ++i) {
-        auto old_protect = vm_protect(pages[i].first, page_size, protect);
-
-        if (!old_protect) {
-            restore_pages(pages, page_size, i);
-            return std::unexpected{old_protect.error()};
-        }
-
-        pages[i].second = *old_protect;
-    }
-
-    return {};
-}
-
 std::expected<void, OsError> trap_threads(uint8_t* from, size_t from_size, uint8_t* to, size_t to_size,
     const std::vector<std::pair<uint8_t*, uint8_t*>>& ip_map, const std::function<void()>& run_fn) {
+    if (!is_valid_range(from, from_size) || !is_valid_range(to, to_size)) {
+        return std::unexpected{OsError::FAILED_TO_PROTECT};
+    }
+
     MEMORY_BASIC_INFORMATION find_me_mbi{};
     MEMORY_BASIC_INFORMATION from_mbi{};
     MEMORY_BASIC_INFORMATION to_mbi{};
@@ -477,31 +503,46 @@ std::expected<void, OsError> trap_threads(uint8_t* from, size_t from_size, uint8
         new_protect = PAGE_EXECUTE_READWRITE;
     }
 
-    // The trap and its pages are built before the locks, and the traps it replaces are freed after them, so keeping
-    // track of traps doesn't allocate or free while they're held (only creating `TrapManager` the first time does).
-    TrapManager::Traps trap{};
-    trap.emplace(from, TrapInfo{from, from_size, ip_map});
-    TrapManager::Pages pages{};
-    TrapManager::add_pages(from, from_size, si.page_size, pages);
-
     // Without `run_fn`, nothing is written: threads are only moved out of `from` (e.g. destroying a hook that's already
     // disabled). The code in `to` doesn't change then, so it isn't protected, threads in it aren't held, and the traps
     // for it are kept.
     auto writes = static_cast<bool>(run_fn);
 
-    if (writes) {
-        TrapManager::add_pages(to, to_size, si.page_size, pages);
-    }
-
-    // A page in both ranges is only changed once, with `to`, so it gets its protection from before either range.
-    PageProtects to_pages{};
-    PageProtects from_pages{};
+    // The pages are put back in reverse order, so a page in both ranges ends up with its protection from before either.
+    std::vector<VmProtection> to_pages{};
 
     if (writes) {
-        add_page_protects(to, to_size, si.page_size, {}, to_pages);
+        auto listed = pages_of(to, to_size, si.page_size);
+
+        if (!listed.has_value()) {
+            return std::unexpected{listed.error()};
+        }
+
+        to_pages = std::move(listed.value());
     }
 
-    add_page_protects(from, from_size, si.page_size, to_pages, from_pages);
+    auto listed_from = pages_of(from, from_size, si.page_size);
+
+    if (!listed_from.has_value()) {
+        return std::unexpected{listed_from.error()};
+    }
+
+    auto from_pages = std::move(listed_from.value());
+
+    // The trap and its pages are built before the locks, and the traps it replaces are freed after them, so keeping
+    // track of traps doesn't allocate or free while they're held (only creating `TrapManager` the first time does).
+    TrapManager::Traps trap{};
+    trap.emplace(from, TrapInfo{from, from_size, ip_map});
+    TrapManager::Pages pages{};
+
+    for (const auto& page : from_pages) {
+        pages.insert(page.address);
+    }
+
+    for (const auto& page : to_pages) {
+        pages.insert(page.address);
+    }
+
     TrapManager::Traps replaced{};
     TrapManager::Held held{from, from_size, to, writes ? to_size : 0};
 
@@ -561,13 +602,13 @@ std::expected<void, OsError> trap_threads(uint8_t* from, size_t from_size, uint8
 
     // Protect `to` first (if it's written): a thread trapped in `from` is moved there, and has to wait until `run_fn`
     // is done with it.
-    if (auto protected_to = protect_pages(to_pages, si.page_size, new_protect); !protected_to) {
+    if (auto protected_to = protect_pages(to_pages, new_protect); !protected_to) {
         stop_patching(false);
         return std::unexpected{protected_to.error()};
     }
 
-    if (auto protected_from = protect_pages(from_pages, si.page_size, new_protect); !protected_from) {
-        restore_pages(to_pages, si.page_size, to_pages.size());
+    if (auto protected_from = protect_pages(from_pages, new_protect); !protected_from) {
+        restore_pages(to_pages, to_pages.size());
         stop_patching(false);
         return std::unexpected{protected_from.error()};
     }
@@ -576,8 +617,8 @@ std::expected<void, OsError> trap_threads(uint8_t* from, size_t from_size, uint8
         run_fn();
     }
 
-    restore_pages(from_pages, si.page_size, from_pages.size());
-    restore_pages(to_pages, si.page_size, to_pages.size());
+    restore_pages(from_pages, from_pages.size());
+    restore_pages(to_pages, to_pages.size());
     stop_patching(true);
 
     return {};
