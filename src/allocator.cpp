@@ -231,10 +231,28 @@ std::expected<uint8_t*, Allocator::Error> Allocator::allocate_nearby_memory(
     search_start = std::max(search_start, si.min_address);
     search_end = std::min(search_end, si.max_address);
     desired_address = align_up(desired_address, si.allocation_granularity);
+
+    // The highest start whose first `used_size` bytes end in range of every desired address. Nothing above it can be
+    // used, so neither search looks there.
+    auto highest_end = std::numeric_limits<uintptr_t>::max();
+
+    for (auto* address : desired_addresses) {
+        const auto value = reinterpret_cast<uintptr_t>(address);
+        highest_end = std::min(highest_end, max_distance > std::numeric_limits<uintptr_t>::max() - value
+                                                ? std::numeric_limits<uintptr_t>::max()
+                                                : value + max_distance);
+    }
+
+    if (highest_end < used_size) {
+        return std::unexpected{Error::NO_MEMORY_IN_RANGE};
+    }
+
+    auto* highest_start = align_down(reinterpret_cast<uint8_t*>(highest_end - used_size), si.allocation_granularity);
     VmBasicInfo mbi{};
 
     // Search backwards from the desired_address.
-    for (auto p = desired_address; p > search_start && in_range(p, desired_addresses, max_distance);) {
+    for (auto p = std::min(desired_address, highest_start);
+        p > search_start && in_range(p, desired_addresses, max_distance);) {
         auto result = vm_query(p);
 
         if (!result) {
@@ -266,7 +284,7 @@ std::expected<uint8_t*, Allocator::Error> Allocator::allocate_nearby_memory(
     }
 
     // Search forwards from the desired_address.
-    for (auto p = desired_address; p < search_end && in_range(p, desired_addresses, max_distance);
+    for (auto p = desired_address; p < search_end && p <= highest_start && in_range(p, desired_addresses, max_distance);
         p += align_up(mbi.size, si.allocation_granularity)) {
         auto result = vm_query(p);
 

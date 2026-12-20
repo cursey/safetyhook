@@ -73,14 +73,33 @@ std::expected<std::vector<VmProtection>, OsError> vm_protect(uint8_t* address, s
     return vm_protect(address, size, protect);
 }
 
-// `VirtualProtect` only returns the old protection of a range's first page, so each page is changed on its own.
-// `trap_threads` lists its pages before anything is protected, since it can't allocate while pages are protected (the
-// heap can be hooked too).
-static std::vector<VmProtection> pages_of(uint8_t* address, size_t size, size_t page_size) {
-    std::vector<VmProtection> pages{};
+// Fails for an empty range or one that runs past the end of the address space, like `VirtualProtect` does for an empty
+// one.
+static bool is_valid_range(uint8_t* address, size_t size) {
+    return size != 0 && size <= std::numeric_limits<uintptr_t>::max() - reinterpret_cast<uintptr_t>(address);
+}
 
-    for (auto* page = align_down(address, page_size); page < address + size; page += page_size) {
-        pages.push_back({page, page_size, 0});
+// `VirtualProtect` only returns the old protection of a range's first page, so each page is changed on its own. The
+// pages are listed before any of them is protected, since nothing can allocate while they are (the heap's code can be
+// on one of them). Each region is checked before its pages are listed, so a range that isn't mapped fails at its first
+// bad region instead of after listing all of it.
+static std::expected<std::vector<VmProtection>, OsError> pages_of(uint8_t* address, size_t size, size_t page_size) {
+    std::vector<VmProtection> pages{};
+    auto* page = align_down(address, page_size);
+    auto* end = address + size;
+
+    while (page < end) {
+        MEMORY_BASIC_INFORMATION mbi{};
+
+        if (VirtualQuery(page, &mbi, sizeof(mbi)) == 0 || mbi.State != MEM_COMMIT) {
+            return std::unexpected{OsError::FAILED_TO_PROTECT};
+        }
+
+        auto* region_end = static_cast<uint8_t*>(mbi.BaseAddress) + mbi.RegionSize;
+
+        for (; page < end && page < region_end; page += page_size) {
+            pages.push_back({page, page_size, 0});
+        }
     }
 
     return pages;
@@ -111,24 +130,18 @@ static std::expected<void, OsError> protect_pages(std::vector<VmProtection>& pag
 }
 
 std::expected<std::vector<VmProtection>, OsError> vm_protect(uint8_t* address, size_t size, uint32_t protect) {
-    if (size > std::numeric_limits<uintptr_t>::max() - reinterpret_cast<uintptr_t>(address)) {
+    if (!is_valid_range(address, size)) {
         return std::unexpected{OsError::FAILED_TO_PROTECT};
     }
 
-    // Pages are changed as they're listed, so a range that isn't mapped fails at its first bad page instead of after
-    // listing all of it.
-    const auto page_size = system_info().page_size;
-    std::vector<VmProtection> pages{};
+    auto pages = pages_of(address, size, system_info().page_size);
 
-    for (auto* page = align_down(address, page_size); page < address + size; page += page_size) {
-        DWORD old_protect = 0;
+    if (!pages.has_value()) {
+        return std::unexpected{pages.error()};
+    }
 
-        if (VirtualProtect(page, page_size, protect, &old_protect) == FALSE) {
-            restore_pages(pages, pages.size());
-            return std::unexpected{OsError::FAILED_TO_PROTECT};
-        }
-
-        pages.push_back({page, page_size, old_protect});
+    if (auto protected_pages = protect_pages(pages.value(), protect); !protected_pages.has_value()) {
+        return std::unexpected{protected_pages.error()};
     }
 
     return pages;
@@ -282,12 +295,6 @@ public:
     }
 
     bool is_trapped_page(uint8_t* address) const { return m_pages.contains(align_down(address, m_page_size)); }
-
-    static void add_pages(uint8_t* address, size_t size, uint32_t page_size, Pages& pages) {
-        for (auto* page = align_down(address, page_size); page < address + size; page += page_size) {
-            pages.insert(page);
-        }
-    }
 
     // A page stays trapped even after its trap is replaced, so a fault there that's handled late is still resumed.
     void trap_pages(Pages& pages) { m_pages.merge(pages); }
@@ -460,8 +467,7 @@ static std::mutex virtual_protect_mutex;
 
 std::expected<void, OsError> trap_threads(uint8_t* from, size_t from_size, uint8_t* to, size_t to_size,
     const std::vector<std::pair<uint8_t*, uint8_t*>>& ip_map, const std::function<void()>& run_fn) {
-    if (from_size > std::numeric_limits<uintptr_t>::max() - reinterpret_cast<uintptr_t>(from) ||
-        to_size > std::numeric_limits<uintptr_t>::max() - reinterpret_cast<uintptr_t>(to)) {
+    if (!is_valid_range(from, from_size) || !is_valid_range(to, to_size)) {
         return std::unexpected{OsError::FAILED_TO_PROTECT};
     }
 
@@ -497,25 +503,46 @@ std::expected<void, OsError> trap_threads(uint8_t* from, size_t from_size, uint8
         new_protect = PAGE_EXECUTE_READWRITE;
     }
 
-    // The trap and its pages are built before the locks, and the traps it replaces are freed after them, so keeping
-    // track of traps doesn't allocate or free while they're held (only creating `TrapManager` the first time does).
-    TrapManager::Traps trap{};
-    trap.emplace(from, TrapInfo{from, from_size, ip_map});
-    TrapManager::Pages pages{};
-    TrapManager::add_pages(from, from_size, si.page_size, pages);
-
     // Without `run_fn`, nothing is written: threads are only moved out of `from` (e.g. destroying a hook that's already
     // disabled). The code in `to` doesn't change then, so it isn't protected, threads in it aren't held, and the traps
     // for it are kept.
     auto writes = static_cast<bool>(run_fn);
 
+    // The pages are put back in reverse order, so a page in both ranges ends up with its protection from before either.
+    std::vector<VmProtection> to_pages{};
+
     if (writes) {
-        TrapManager::add_pages(to, to_size, si.page_size, pages);
+        auto listed = pages_of(to, to_size, si.page_size);
+
+        if (!listed.has_value()) {
+            return std::unexpected{listed.error()};
+        }
+
+        to_pages = std::move(listed.value());
     }
 
-    // The pages are put back in reverse order, so a page in both ranges ends up with its protection from before either.
-    auto to_pages = writes ? pages_of(to, to_size, si.page_size) : std::vector<VmProtection>{};
-    auto from_pages = pages_of(from, from_size, si.page_size);
+    auto listed_from = pages_of(from, from_size, si.page_size);
+
+    if (!listed_from.has_value()) {
+        return std::unexpected{listed_from.error()};
+    }
+
+    auto from_pages = std::move(listed_from.value());
+
+    // The trap and its pages are built before the locks, and the traps it replaces are freed after them, so keeping
+    // track of traps doesn't allocate or free while they're held (only creating `TrapManager` the first time does).
+    TrapManager::Traps trap{};
+    trap.emplace(from, TrapInfo{from, from_size, ip_map});
+    TrapManager::Pages pages{};
+
+    for (const auto& page : from_pages) {
+        pages.insert(page.address);
+    }
+
+    for (const auto& page : to_pages) {
+        pages.insert(page.address);
+    }
+
     TrapManager::Traps replaced{};
     TrapManager::Held held{from, from_size, to, writes ? to_size : 0};
 

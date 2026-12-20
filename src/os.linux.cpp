@@ -69,8 +69,13 @@ std::expected<std::vector<VmProtection>, OsError> vm_protect(uint8_t* address, s
     return vm_protect(address, size, prot);
 }
 
+// Fails for an empty range or one that runs past the end of the address space, like on Windows.
+static bool is_valid_range(uint8_t* address, size_t size) {
+    return size != 0 && size <= std::numeric_limits<uintptr_t>::max() - reinterpret_cast<uintptr_t>(address);
+}
+
 std::expected<std::vector<VmProtection>, OsError> vm_protect(uint8_t* address, size_t size, uint32_t protect) {
-    if (size > std::numeric_limits<uintptr_t>::max() - reinterpret_cast<uintptr_t>(address)) {
+    if (!is_valid_range(address, size)) {
         return std::unexpected{OsError::FAILED_TO_PROTECT};
     }
 
@@ -258,8 +263,7 @@ static void restore_protections(const std::vector<VmProtection>& old_protections
 
 std::expected<void, OsError> trap_threads(uint8_t* from, size_t from_size, uint8_t* to, size_t to_size,
     [[maybe_unused]] const std::vector<std::pair<uint8_t*, uint8_t*>>& ip_map, const std::function<void()>& run_fn) {
-    if (from_size > std::numeric_limits<uintptr_t>::max() - reinterpret_cast<uintptr_t>(from) ||
-        to_size > std::numeric_limits<uintptr_t>::max() - reinterpret_cast<uintptr_t>(to)) {
+    if (!is_valid_range(from, from_size) || !is_valid_range(to, to_size)) {
         return std::unexpected{OsError::FAILED_TO_PROTECT};
     }
 
