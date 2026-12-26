@@ -202,17 +202,13 @@ std::expected<uint8_t*, Allocator::Error> Allocator::allocate_nearby_memory(
         return std::unexpected{Error::BAD_VIRTUAL_ALLOC};
     }
 
-    auto attempt_allocation = [&](uint8_t* p) -> uint8_t* {
+    auto attempt_allocation = [&](uint8_t* p) -> std::expected<uint8_t*, OsError> {
         if (!in_range(p, desired_addresses, max_distance) ||
             !in_range(p + used_size, desired_addresses, max_distance)) {
-            return nullptr;
+            return std::unexpected{OsError::ADDRESS_NOT_AVAILABLE};
         }
 
-        if (auto result = vm_allocate(p, size, VM_ACCESS_RWX)) {
-            return result.value();
-        }
-
-        return nullptr;
+        return vm_allocate(p, size, VM_ACCESS_RWX);
     };
 
     auto si = system_info();
@@ -275,8 +271,15 @@ std::expected<uint8_t*, Allocator::Error> Allocator::allocate_nearby_memory(
                 continue;
             }
 
-            if (auto allocation_address = attempt_allocation(p); allocation_address != nullptr) {
-                return allocation_address;
+            const auto allocation_address = attempt_allocation(p);
+
+            if (allocation_address.has_value()) {
+                return allocation_address.value();
+            }
+
+            // The OS refused the memory itself (e.g. SELinux blocks RWX), so no other address would work either.
+            if (allocation_address.error() != OsError::ADDRESS_NOT_AVAILABLE) {
+                return std::unexpected{Error::BAD_VIRTUAL_ALLOC};
             }
         }
 
@@ -307,8 +310,14 @@ std::expected<uint8_t*, Allocator::Error> Allocator::allocate_nearby_memory(
             continue;
         }
 
-        if (auto allocation_address = attempt_allocation(candidate); allocation_address != nullptr) {
-            return allocation_address;
+        const auto allocation_address = attempt_allocation(candidate);
+
+        if (allocation_address.has_value()) {
+            return allocation_address.value();
+        }
+
+        if (allocation_address.error() != OsError::ADDRESS_NOT_AVAILABLE) {
+            return std::unexpected{Error::BAD_VIRTUAL_ALLOC};
         }
     }
 

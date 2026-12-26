@@ -17,6 +17,7 @@ namespace safetyhook {
 
 enum class OsError {
     FAILED_TO_ALLOCATE,
+    ADDRESS_NOT_AVAILABLE,
     FAILED_TO_PROTECT,
     FAILED_TO_QUERY,
     FAILED_TO_GET_NEXT_THREAD,
@@ -57,6 +58,9 @@ struct VmProtection {
     uint32_t protect;
 };
 
+/// @brief Allocates memory at `address`, or anywhere if it's null.
+/// @return The allocated memory. `ADDRESS_NOT_AVAILABLE` means the memory can't be placed at `address`, but another
+/// address may work. Any other error means the OS refused the allocation itself.
 std::expected<uint8_t*, OsError> SAFETYHOOK_API vm_allocate(uint8_t* address, size_t size, VmAccess access);
 void SAFETYHOOK_API vm_free(uint8_t* address, size_t size);
 

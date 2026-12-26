@@ -44,7 +44,9 @@ std::expected<uint8_t*, OsError> vm_allocate(uint8_t* address, size_t size, VmAc
     auto* result = VirtualAlloc(address, size, MEM_COMMIT | MEM_RESERVE, protect);
 
     if (result == nullptr) {
-        return std::unexpected{OsError::FAILED_TO_ALLOCATE};
+        // `VirtualAlloc` sets this error when part of the range is already reserved.
+        return std::unexpected{
+            GetLastError() == ERROR_INVALID_ADDRESS ? OsError::ADDRESS_NOT_AVAILABLE : OsError::FAILED_TO_ALLOCATE};
     }
 
     return static_cast<uint8_t*>(result);

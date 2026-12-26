@@ -41,7 +41,7 @@ std::expected<uint8_t*, OsError> vm_allocate(uint8_t* address, size_t size, VmAc
     // Without `MAP_FIXED`, `mmap` treats `address` as a hint and maps somewhere else if that range is taken.
     if (address != nullptr && result != address) {
         munmap(result, size);
-        return std::unexpected{OsError::FAILED_TO_ALLOCATE};
+        return std::unexpected{OsError::ADDRESS_NOT_AVAILABLE};
     }
 
     return static_cast<uint8_t*>(result);

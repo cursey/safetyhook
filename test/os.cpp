@@ -36,6 +36,20 @@ void unmap_two_pages(uint8_t* first_page, [[maybe_unused]] size_t page_size) {
 }
 } // namespace
 
+// `allocate_near` only tries another address after this error, so a taken address must not look like a refused
+// allocation.
+TEST(Os, AllocatingAtATakenAddressHasItsOwnError) {
+    const auto page_size = safetyhook::system_info().page_size;
+    auto* first_page = map_two_pages(page_size);
+    ASSERT_NE(first_page, nullptr);
+
+    const auto allocation = safetyhook::vm_allocate(first_page, page_size, safetyhook::VM_ACCESS_RW);
+    ASSERT_FALSE(allocation.has_value());
+    EXPECT_EQ(allocation.error(), safetyhook::OsError::ADDRESS_NOT_AVAILABLE);
+
+    unmap_two_pages(first_page, page_size);
+}
+
 // The access checks must look at every page the range touches, not just the first.
 TEST(Os, AccessChecksCoverTheWholeRange) {
     const auto page_size = safetyhook::system_info().page_size;

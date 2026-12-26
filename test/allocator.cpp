@@ -145,7 +145,10 @@ TEST(Allocator, AllocateNearUsesAlignedBlockInsideUnalignedFreeRegion) {
 #endif
 
 #if SAFETYHOOK_OS_LINUX
+#include <fstream>
+
 #include <sys/mman.h>
+#include <sys/resource.h>
 
 // glibc before 2.28 has no `MAP_FIXED_NOREPLACE`. Kernels before 4.17 ignore the flag, so the tests below skip there.
 #ifndef MAP_FIXED_NOREPLACE
@@ -193,6 +196,37 @@ private:
     uint8_t* m_base{};
     size_t m_size{};
 };
+
+// Limits the address space to what's mapped now plus `room` bytes, so `mmap` refuses anything bigger at every address.
+class AddressSpaceLimit {
+public:
+    explicit AddressSpaceLimit(size_t room) {
+        size_t mapped_pages = 0;
+        std::ifstream{"/proc/self/statm"} >> mapped_pages;
+
+        if (mapped_pages == 0 || getrlimit(RLIMIT_AS, &m_old_limit) != 0) {
+            return;
+        }
+
+        auto limit = m_old_limit;
+        limit.rlim_cur = mapped_pages * safetyhook::system_info().page_size + room;
+        active = setrlimit(RLIMIT_AS, &limit) == 0;
+    }
+
+    ~AddressSpaceLimit() {
+        if (active) {
+            setrlimit(RLIMIT_AS, &m_old_limit);
+        }
+    }
+
+    AddressSpaceLimit(const AddressSpaceLimit&) = delete;
+    AddressSpaceLimit& operator=(const AddressSpaceLimit&) = delete;
+
+    bool active{};
+
+private:
+    rlimit m_old_limit{};
+};
 } // namespace
 
 // The block fits in the free region, but not at the queried address, so it has to start lower in the region.
@@ -226,6 +260,44 @@ TEST(Allocator, AllocateNearFindsFreeRegionAfterMapping) {
 
     ASSERT_TRUE(allocation.has_value());
     EXPECT_EQ(allocation->data(), pages.hole);
+}
+
+// When `mmap` refuses the memory itself, the search stops at the first attempt. Trying every page in range took
+// seconds, and ended with `NO_MEMORY_IN_RANGE` instead.
+TEST(Allocator, AllocateNearStopsWhenMemoryIsRefused) {
+    const auto page_size = safetyhook::system_info().page_size;
+    const size_t block_size = 8 * 1024 * 1024;
+    const auto block_pages = block_size / page_size;
+    PagesWithHole pages{6 * block_pages, 3 * block_pages, 2 * block_pages}; // 3 blocks mapped, 2 free, 1 mapped.
+
+    if (pages.hole == nullptr) {
+        GTEST_SKIP() << "address range not available";
+    }
+
+    // The first address has less than a block free after it, so only the backward search tries to allocate. The second
+    // is in the mapping before the hole, so only the forward search does.
+    const std::pair<uint8_t*, uint8_t*> cases[]{
+        {pages.hole + block_size + page_size, pages.hole + block_size},
+        {pages.hole - page_size, pages.hole},
+    };
+
+    for (const auto& [desired_address, expected_address] : cases) {
+        const auto allocator = safetyhook::Allocator::create();
+
+        {
+            const AddressSpaceLimit limit{block_size / 2};
+            ASSERT_TRUE(limit.active);
+
+            const auto allocation = allocator->allocate_near({desired_address}, block_size, 2 * block_size);
+            ASSERT_FALSE(allocation.has_value());
+            EXPECT_EQ(allocation.error(), safetyhook::Allocator::Error::BAD_VIRTUAL_ALLOC);
+        }
+
+        // The hole itself is fine: the same allocation works without the limit.
+        const auto allocation = allocator->allocate_near({desired_address}, block_size, 2 * block_size);
+        ASSERT_TRUE(allocation.has_value());
+        EXPECT_EQ(allocation->data(), expected_address);
+    }
 }
 
 // Memory freed at the start of a block must go back to that block, even when another block ends right there.
