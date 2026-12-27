@@ -8,8 +8,8 @@ bool is_executable(uint8_t* address) {
 }
 
 UnprotectMemory::~UnprotectMemory() {
-    if (m_address != nullptr) {
-        [[maybe_unused]] auto old_protection = vm_protect(m_address, m_size, m_original_protection);
+    for (const auto& page : m_original_protections) {
+        [[maybe_unused]] auto restored = vm_protect(page.address, page.size, page.protect);
     }
 }
 
@@ -19,25 +19,21 @@ UnprotectMemory::UnprotectMemory(UnprotectMemory&& other) noexcept {
 
 UnprotectMemory& UnprotectMemory::operator=(UnprotectMemory&& other) noexcept {
     if (this != &other) {
-        m_address = other.m_address;
-        m_size = other.m_size;
-        m_original_protection = other.m_original_protection;
-        other.m_address = nullptr;
-        other.m_size = 0;
-        other.m_original_protection = 0;
+        m_original_protections = std::move(other.m_original_protections);
+        other.m_original_protections.clear();
     }
 
     return *this;
 }
 
 std::optional<UnprotectMemory> unprotect(uint8_t* address, size_t size) {
-    auto old_protection = vm_protect(address, size, VM_ACCESS_RWX);
+    auto old_protections = vm_protect(address, size, VM_ACCESS_RWX);
 
-    if (!old_protection) {
+    if (!old_protections) {
         return std::nullopt;
     }
 
-    return UnprotectMemory{address, size, old_protection.value()};
+    return UnprotectMemory{std::move(*old_protections)};
 }
 
 } // namespace safetyhook

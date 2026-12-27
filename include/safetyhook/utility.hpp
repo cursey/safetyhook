@@ -5,11 +5,13 @@
 #include <cstdint>
 #include <optional>
 #include <type_traits>
+#include <vector>
 #else
 import std.compat;
 #endif
 
 #include "safetyhook/common.hpp"
+#include "safetyhook/os.hpp"
 
 namespace safetyhook {
 template <typename T> constexpr void store(uint8_t* address, const T& value) {
@@ -38,12 +40,10 @@ public:
 private:
     friend std::optional<UnprotectMemory> SAFETYHOOK_API unprotect(uint8_t*, size_t);
 
-    UnprotectMemory(uint8_t* address, size_t size, uint32_t original_protection)
-        : m_address{address}, m_size{size}, m_original_protection{original_protection} {}
+    explicit UnprotectMemory(std::vector<VmProtection> original_protections)
+        : m_original_protections{std::move(original_protections)} {}
 
-    uint8_t* m_address{};
-    size_t m_size{};
-    uint32_t m_original_protection{};
+    std::vector<VmProtection> m_original_protections{};
 };
 
 [[nodiscard]] std::optional<UnprotectMemory> SAFETYHOOK_API unprotect(uint8_t* address, size_t size);
