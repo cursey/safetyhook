@@ -1,6 +1,8 @@
 #include <algorithm>
 #include <cassert>
 #include <iterator>
+#include <map>
+#include <mutex>
 #include <optional>
 
 #if __has_include("Zydis/Zydis.h")
@@ -116,6 +118,29 @@ constexpr auto make_jmp_e9(uint8_t* src, uint8_t* dst) {
     return {};
 }
 
+// A hook that's stacked on another one has a copy of its patch, so its trampoline jumps to the entry of the hook below:
+// the jump to the destination at the end of that hook's trampoline. To take the hook below out, its entry is pointed at
+// its own copy of the original code, and its trampoline is kept until no hook is stacked on it.
+namespace {
+struct Stack {
+    size_t hooks{};       // How many hooks are stacked on the entry.
+    InlineHook removed{}; // The hook the entry belongs to, once it's removed.
+};
+
+// Nothing is allocated or freed while the mutex is held: the allocator can be hooked too, and disabling that hook waits
+// for the mutex.
+struct Stacks {
+    std::mutex mutex{};
+    std::map<uint8_t*, Stack> by_entry{};
+};
+
+// Leaked, since hooks can be destroyed after static variables are.
+Stacks& stacks() {
+    static auto* stacks = new Stacks{};
+    return *stacks;
+}
+} // namespace
+
 static bool decode(ZydisDecodedInstruction* ix, uint8_t* ip) {
     ZydisDecoder decoder{};
     ZyanStatus status;
@@ -201,12 +226,16 @@ InlineHook& InlineHook::operator=(InlineHook&& other) noexcept {
         m_ips_to_original = std::move(other.m_ips_to_original);
         m_original_bytes = std::move(other.m_original_bytes);
         m_enabled = other.m_enabled;
+        m_bypassed = other.m_bypassed;
+        m_below = other.m_below;
         m_type = other.m_type;
 
         other.m_target = nullptr;
         other.m_destination = nullptr;
         other.m_trampoline_size = 0;
         other.m_enabled = false;
+        other.m_bypassed = false;
+        other.m_below = nullptr;
         other.m_type = Type::Unset;
     }
 
@@ -234,6 +263,20 @@ std::expected<void, InlineHook::Error> InlineHook::setup(
 #elif SAFETYHOOK_ARCH_X86_32
         return e9_result;
 #endif
+    }
+
+    auto& [mutex, by_entry] = stacks(); // Always, so it's allocated before there's a hook.
+
+    if (JmpE9 jmp{}; m_original_bytes[0] == jmp.opcode) {
+        std::copy_n(m_original_bytes.data(), sizeof(jmp), reinterpret_cast<uint8_t*>(&jmp));
+        m_below = m_target + sizeof(jmp) + static_cast<int32_t>(jmp.offset);
+
+        std::map<uint8_t*, Stack> stack{};
+        stack.try_emplace(m_below);
+
+        std::scoped_lock lock{mutex};
+        by_entry.merge(stack);
+        ++by_entry.find(m_below)->second.hooks;
     }
 
     return {};
@@ -517,6 +560,18 @@ std::expected<void, InlineHook::Error> InlineHook::enable() {
         return {};
     }
 
+    if (m_bypassed) {
+        if (auto result = redirect_entry(m_destination); !result) {
+            return result;
+        }
+
+        if (has_hooks_above()) {
+            m_bypassed = false;
+            m_enabled = true;
+            return {};
+        }
+    }
+
     std::optional<Error> error;
 
     // jmp from original to trampoline.
@@ -552,6 +607,7 @@ std::expected<void, InlineHook::Error> InlineHook::enable() {
         return std::unexpected{*error};
     }
 
+    m_bypassed = false;
     m_enabled = true;
 
     return {};
@@ -564,6 +620,14 @@ std::expected<void, InlineHook::Error> InlineHook::disable() {
         return {};
     }
 
+    // If the trampoline was freed by other code, the target is restored at least.
+    if (has_hooks_above() && redirect_entry(m_trampoline.data())) {
+        m_enabled = false;
+        m_bypassed = true;
+
+        return {};
+    }
+
     // The trampoline is still valid, so a thread in it can stay there. One at its start would run the hook again if it
     // was moved to the target and the hook was enabled before it continued.
     return unhook({});
@@ -572,7 +636,7 @@ std::expected<void, InlineHook::Error> InlineHook::disable() {
 std::expected<void, InlineHook::Error> InlineHook::unhook(const std::vector<std::pair<uint8_t*, uint8_t*>>& ip_map) {
     std::function<void()> restore{};
 
-    if (m_enabled) {
+    if (m_enabled || m_bypassed) {
         restore = [this] { std::copy(m_original_bytes.begin(), m_original_bytes.end(), m_target); };
     }
 
@@ -590,6 +654,43 @@ std::expected<void, InlineHook::Error> InlineHook::unhook(const std::vector<std:
     }
 
     m_enabled = false;
+    m_bypassed = false;
+
+    return {};
+}
+
+// The jump to the destination at the end of an E9 trampoline, which the patch leads to.
+uint8_t* InlineHook::entry() const {
+    if (m_type != Type::E9) {
+        return nullptr;
+    }
+
+    return m_trampoline.data() + m_trampoline_size - sizeof(TrampolineEpilogueE9) + sizeof(JmpE9);
+}
+
+bool InlineHook::has_hooks_above() const {
+    auto& [mutex, by_entry] = stacks();
+    std::scoped_lock lock{mutex};
+    return by_entry.contains(entry());
+}
+
+std::expected<void, InlineHook::Error> InlineHook::redirect_entry(uint8_t* destination) {
+    auto write = [src = entry(), destination] {
+#if SAFETYHOOK_ARCH_X86_64
+        store(src + sizeof(JmpFF), destination);
+#elif SAFETYHOOK_ARCH_X86_32
+        store(src, make_jmp_e9(src, destination));
+#endif
+    };
+
+    if (auto result = trap_threads(
+            m_target, m_original_bytes.size(), m_trampoline.data(), m_trampoline_size, m_ips_to_trampoline, write);
+        !result) {
+        return std::unexpected{Error::failed_to_unprotect(m_target)};
+    }
+
+    // The entry was added last. A thread on it doesn't enter the hook anymore once it's bypassed.
+    m_ips_to_original.back().second = destination == m_destination ? m_destination : m_target;
 
     return {};
 }
@@ -601,9 +702,29 @@ void InlineHook::destroy() {
         return;
     }
 
+    auto& [mutex, by_entry] = stacks();
+
+    if (has_hooks_above()) {
+        [[maybe_unused]] auto disable_result = disable();
+        std::scoped_lock stacks_lock{mutex};
+
+        if (auto stack = by_entry.find(entry()); stack != by_entry.end()) {
+            stack->second.removed = std::move(*this);
+            return;
+        }
+    }
+
     // The trampoline is about to be freed, so threads in it are moved to the target, even if the hook was disabled
     // earlier.
     [[maybe_unused]] auto unhook_result = unhook(m_ips_to_original);
     m_trampoline.free();
+
+    // The hook below may have been removed earlier. If this was the last hook on it, it's destroyed now.
+    std::map<uint8_t*, Stack>::node_type below{};
+    std::scoped_lock stacks_lock{mutex};
+
+    if (auto stack = by_entry.find(m_below); stack != by_entry.end() && --stack->second.hooks == 0) {
+        below = by_entry.extract(stack);
+    }
 }
 } // namespace safetyhook

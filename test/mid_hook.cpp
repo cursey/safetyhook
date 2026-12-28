@@ -1,3 +1,9 @@
+#include <algorithm>
+#include <chrono>
+#include <iterator>
+#include <optional>
+#include <thread>
+
 #include <gtest/gtest.h>
 #include <safetyhook.hpp>
 
@@ -141,3 +147,148 @@ TEST(MidHook, MidHookEnableAndDisable) {
     EXPECT_EQ(add_42(1), 43);
     EXPECT_EQ(add_42(2), 44);
 }
+
+namespace {
+void set_first_int_arg(SafetyHookContext& ctx, int value) {
+#if SAFETYHOOK_OS_WINDOWS
+#if SAFETYHOOK_ARCH_X86_64
+    ctx.rcx = static_cast<uintptr_t>(value);
+#elif SAFETYHOOK_ARCH_X86_32
+    ctx.ecx = static_cast<uintptr_t>(value);
+#endif
+#elif SAFETYHOOK_OS_LINUX
+#if SAFETYHOOK_ARCH_X86_64
+    ctx.rdi = static_cast<uintptr_t>(value);
+#elif SAFETYHOOK_ARCH_X86_32
+    *reinterpret_cast<int*>(ctx.esp + 4) = value;
+#endif
+#endif
+}
+} // namespace
+
+TEST(MidHook, MidHookAboveInlineHookOnSameTargetSurvivesLowerRemoval) {
+    struct Target {
+        SAFETYHOOK_NOINLINE static int SAFETYHOOK_FASTCALL get(int a) {
+            volatile int b = a;
+            return b;
+        }
+    };
+
+    using GetFn = int(SAFETYHOOK_FASTCALL*)(int);
+    GetFn volatile get = Target::get;
+
+    EXPECT_EQ(get(5), 5);
+
+    // Bottom: passthrough inline hook.
+    static SafetyHookInline* inline_ptr{};
+    SafetyHookInline inline_hook;
+    inline_ptr = &inline_hook;
+
+    struct Passthrough {
+        static int SAFETYHOOK_FASTCALL get(int a) { return inline_ptr->fastcall<int>(a); }
+    };
+
+    inline_hook = safetyhook::create_inline(Target::get, Passthrough::get);
+
+    EXPECT_EQ(get(5), 5);
+
+    // Top: mid hook on the same target, forcing the arg to 1337.
+    SafetyHookMid mid_hook;
+
+    struct Mid {
+        static void get(SafetyHookContext& ctx) { set_first_int_arg(ctx, 1337); }
+    };
+
+    mid_hook = safetyhook::create_mid(Target::get, Mid::get);
+
+    EXPECT_EQ(get(5), 1337);
+
+    // Remove the lower hook; the mid hook must keep working.
+    inline_hook.reset();
+
+    for (int i = 0; i < 16; ++i) {
+        EXPECT_EQ(get(5), 1337);
+    }
+
+    mid_hook.reset();
+    EXPECT_EQ(get(5), 5);
+}
+
+TEST(MidHook, MidHookReenabledAfterInlineHookBelowRemoved) {
+    struct Target {
+        SAFETYHOOK_NOINLINE static int SAFETYHOOK_FASTCALL get(int a) {
+            volatile int b = a;
+            return b;
+        }
+    };
+
+    using GetFn = int(SAFETYHOOK_FASTCALL*)(int);
+    GetFn volatile get = Target::get;
+
+    static SafetyHookInline* inline_ptr{};
+    SafetyHookInline inline_hook;
+    inline_ptr = &inline_hook;
+
+    struct Plus100 {
+        static int SAFETYHOOK_FASTCALL get(int a) { return inline_ptr->fastcall<int>(a) + 100; }
+    };
+
+    struct Mid {
+        static void get(SafetyHookContext& ctx) { set_first_int_arg(ctx, 1337); }
+    };
+
+    inline_hook = safetyhook::create_inline(Target::get, Plus100::get);
+    auto mid_hook = safetyhook::create_mid(Target::get, Mid::get);
+
+    EXPECT_EQ(get(5), 1437);
+
+    // The mid hook's trampoline leads through the inline hook's. Remove the inline hook while the mid hook is off.
+    ASSERT_TRUE(mid_hook.disable().has_value());
+    inline_hook.reset();
+    ASSERT_TRUE(mid_hook.enable().has_value());
+
+    EXPECT_EQ(get(5), 1337);
+
+    mid_hook.reset();
+    EXPECT_EQ(get(5), 5);
+}
+
+#if SAFETYHOOK_OS_WINDOWS
+TEST(MidHook, StubIsFreedAfterTheHookIsRemoved) {
+    struct Hook {
+        static void fn(SafetyHookContext&) {}
+    };
+
+    const auto page_size = safetyhook::system_info().page_size;
+    auto page = safetyhook::vm_allocate(nullptr, page_size, safetyhook::VM_ACCESS_RWX);
+    auto unrelated = safetyhook::vm_allocate(nullptr, page_size, safetyhook::VM_ACCESS_RWX);
+    ASSERT_TRUE(page.has_value());
+    ASSERT_TRUE(unrelated.has_value());
+    constexpr uint8_t code[]{0xB8, 42, 0, 0, 0, 0xC3}; // mov eax, 42; ret
+    std::copy(std::begin(code), std::end(code), *page);
+    auto fn = reinterpret_cast<int (*)()>(*page);
+    auto allocator = safetyhook::Allocator::create();
+    auto hook_result = SafetyHookMid::create(allocator, fn, Hook::fn);
+    ASSERT_TRUE(hook_result.has_value());
+    std::optional<SafetyHookMid> hook{std::move(*hook_result)};
+    std::thread destroying{};
+    std::optional<safetyhook::Allocation> other{};
+
+    // The hook can't be removed while something else is being patched, so its destructor waits. The target still jumps
+    // to the stub then, and memory that's allocated meanwhile can't be the stub's.
+    auto patched = safetyhook::trap_threads(*unrelated, 1, *unrelated + 0x800, 1, {}, [&] {
+        destroying = std::thread{[&] { hook.reset(); }};
+        std::this_thread::sleep_for(std::chrono::milliseconds{200});
+        other = allocator->allocate(128).value();
+        constexpr uint8_t other_code[]{0xB8, 1, 0, 0, 0, 0xC3}; // mov eax, 1; ret
+        std::copy(std::begin(other_code), std::end(other_code), other->data());
+        EXPECT_EQ(fn(), 42);
+    });
+    destroying.join();
+
+    EXPECT_TRUE(patched.has_value());
+    EXPECT_EQ(fn(), 42);
+    safetyhook::vm_free(*page, page_size);
+    safetyhook::vm_free(*unrelated, page_size);
+}
+#endif

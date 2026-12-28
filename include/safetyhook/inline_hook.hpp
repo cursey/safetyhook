@@ -366,6 +366,8 @@ private:
     std::vector<std::pair<uint8_t*, uint8_t*>> m_ips_to_original{};
     std::recursive_mutex m_mutex{};
     bool m_enabled{};
+    bool m_bypassed{};  // Disabled, but the patch is still in place and leads to the original code.
+    uint8_t* m_below{}; // Where the jump that the target started with leads: to the hook below, if there's one.
     Type m_type{Type::Unset};
 
     std::expected<void, Error> setup(
@@ -377,6 +379,9 @@ private:
 #endif
 
     std::expected<void, Error> unhook(const std::vector<std::pair<uint8_t*, uint8_t*>>& ip_map);
+    [[nodiscard]] uint8_t* entry() const;
+    [[nodiscard]] bool has_hooks_above() const;
+    std::expected<void, Error> redirect_entry(uint8_t* destination);
     void destroy();
 };
 } // namespace safetyhook

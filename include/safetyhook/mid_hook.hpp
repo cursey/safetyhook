@@ -154,9 +154,9 @@ public:
     [[nodiscard]] bool enabled() const { return m_hook.enabled(); }
 
 private:
+    Allocation m_stub{}; // Before `m_hook`, so it's freed after the target stops jumping to it.
     InlineHook m_hook{};
     uint8_t* m_target{};
-    Allocation m_stub{};
     MidHookFn m_destination{};
 
     std::expected<void, Error> setup(
