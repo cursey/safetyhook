@@ -1,6 +1,8 @@
 #include <algorithm>
 #include <cassert>
 #include <iterator>
+#include <map>
+#include <mutex>
 #include <optional>
 
 #if __has_include("Zydis/Zydis.h")
@@ -116,6 +118,27 @@ constexpr auto make_jmp_e9(uint8_t* src, uint8_t* dst) {
     return {};
 }
 
+// A hook that's stacked on another one has a copy of its patch, so its trampoline jumps to the entry of the hook below:
+// the jump to the destination at the end of that hook's trampoline. To take the hook below out, its entry is pointed at
+// its own copy of the original code, and its trampoline is kept until no hook is stacked on it.
+namespace {
+struct Stack {
+    size_t hooks{};       // How many hooks are stacked on the entry.
+    InlineHook removed{}; // The hook the entry belongs to, once it's removed.
+};
+
+// By entry. Leaked, since hooks can be destroyed after static variables are.
+std::map<uint8_t*, Stack>& stacks() {
+    static auto* stacks = new std::map<uint8_t*, Stack>{};
+    return *stacks;
+}
+
+std::mutex& stacks_mutex() {
+    static auto* mutex = new std::mutex{};
+    return *mutex;
+}
+} // namespace
+
 static bool decode(ZydisDecodedInstruction* ix, uint8_t* ip) {
     ZydisDecoder decoder{};
     ZyanStatus status;
@@ -201,12 +224,16 @@ InlineHook& InlineHook::operator=(InlineHook&& other) noexcept {
         m_ips_to_original = std::move(other.m_ips_to_original);
         m_original_bytes = std::move(other.m_original_bytes);
         m_enabled = other.m_enabled;
+        m_bypassed = other.m_bypassed;
+        m_below = other.m_below;
         m_type = other.m_type;
 
         other.m_target = nullptr;
         other.m_destination = nullptr;
         other.m_trampoline_size = 0;
         other.m_enabled = false;
+        other.m_bypassed = false;
+        other.m_below = nullptr;
         other.m_type = Type::Unset;
     }
 
@@ -234,6 +261,14 @@ std::expected<void, InlineHook::Error> InlineHook::setup(
 #elif SAFETYHOOK_ARCH_X86_32
         return e9_result;
 #endif
+    }
+
+    if (JmpE9 jmp{}; m_original_bytes[0] == jmp.opcode) {
+        std::copy_n(m_original_bytes.data(), sizeof(jmp), reinterpret_cast<uint8_t*>(&jmp));
+        m_below = m_target + sizeof(jmp) + static_cast<int32_t>(jmp.offset);
+
+        std::scoped_lock lock{stacks_mutex()};
+        ++stacks()[m_below].hooks;
     }
 
     return {};
@@ -517,6 +552,19 @@ std::expected<void, InlineHook::Error> InlineHook::enable() {
         return {};
     }
 
+    if (m_bypassed) {
+        if (auto result = redirect_entry(m_destination); !result) {
+            return result;
+        }
+
+        m_bypassed = false;
+
+        if (has_hooks_above()) {
+            m_enabled = true;
+            return {};
+        }
+    }
+
     std::optional<Error> error;
 
     // jmp from original to trampoline.
@@ -564,6 +612,14 @@ std::expected<void, InlineHook::Error> InlineHook::disable() {
         return {};
     }
 
+    // If the trampoline was freed by other code, the target is restored at least.
+    if (has_hooks_above() && redirect_entry(m_trampoline.data())) {
+        m_enabled = false;
+        m_bypassed = true;
+
+        return {};
+    }
+
     // The trampoline is still valid, so a thread in it can stay there. One at its start would run the hook again if it
     // was moved to the target and the hook was enabled before it continued.
     return unhook({});
@@ -572,7 +628,7 @@ std::expected<void, InlineHook::Error> InlineHook::disable() {
 std::expected<void, InlineHook::Error> InlineHook::unhook(const std::vector<std::pair<uint8_t*, uint8_t*>>& ip_map) {
     std::function<void()> restore{};
 
-    if (m_enabled) {
+    if (m_enabled || m_bypassed) {
         restore = [this] { std::copy(m_original_bytes.begin(), m_original_bytes.end(), m_target); };
     }
 
@@ -590,6 +646,42 @@ std::expected<void, InlineHook::Error> InlineHook::unhook(const std::vector<std:
     }
 
     m_enabled = false;
+    m_bypassed = false;
+
+    return {};
+}
+
+// The jump to the destination at the end of an E9 trampoline, which the patch leads to.
+uint8_t* InlineHook::entry() const {
+    if (m_type != Type::E9) {
+        return nullptr;
+    }
+
+    return m_trampoline.data() + m_trampoline_size - sizeof(TrampolineEpilogueE9) + sizeof(JmpE9);
+}
+
+bool InlineHook::has_hooks_above() const {
+    std::scoped_lock lock{stacks_mutex()};
+    return stacks().contains(entry());
+}
+
+std::expected<void, InlineHook::Error> InlineHook::redirect_entry(uint8_t* destination) {
+    auto write = [src = entry(), destination] {
+#if SAFETYHOOK_ARCH_X86_64
+        store(src + sizeof(JmpFF), destination);
+#elif SAFETYHOOK_ARCH_X86_32
+        store(src, make_jmp_e9(src, destination));
+#endif
+    };
+
+    if (auto result = trap_threads(
+            m_target, m_original_bytes.size(), m_trampoline.data(), m_trampoline_size, m_ips_to_trampoline, write);
+        !result) {
+        return std::unexpected{Error::failed_to_unprotect(m_target)};
+    }
+
+    // The entry was added last. A thread on it doesn't enter the hook anymore once it's bypassed.
+    m_ips_to_original.back().second = destination == m_destination ? m_destination : m_target;
 
     return {};
 }
@@ -601,9 +693,28 @@ void InlineHook::destroy() {
         return;
     }
 
+    if (has_hooks_above()) {
+        [[maybe_unused]] auto disable_result = disable();
+        std::scoped_lock stacks_lock{stacks_mutex()};
+
+        if (auto stack = stacks().find(entry()); stack != stacks().end()) {
+            stack->second.removed = std::move(*this);
+            return;
+        }
+    }
+
     // The trampoline is about to be freed, so threads in it are moved to the target, even if the hook was disabled
     // earlier.
     [[maybe_unused]] auto unhook_result = unhook(m_ips_to_original);
     m_trampoline.free();
+
+    // The hook below may have been removed earlier. If this was the last hook on it, it's destroyed now.
+    InlineHook below{};
+    std::scoped_lock stacks_lock{stacks_mutex()};
+
+    if (auto stack = stacks().find(m_below); stack != stacks().end() && --stack->second.hooks == 0) {
+        below = std::move(stack->second.removed);
+        stacks().erase(stack);
+    }
 }
 } // namespace safetyhook

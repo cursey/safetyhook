@@ -112,6 +112,165 @@ TEST(InlineHook, FunctionHookedMultipleTimes) {
     hook0.reset();
 }
 
+namespace {
+SafetyHookInline *bob_slot, *alice_slot, *eve_slot, *carol_slot;
+std::string bob(std::string n) {
+    return bob_slot->call<std::string>(n + " and bob");
+}
+std::string alice(std::string n) {
+    return alice_slot->call<std::string>(n + " and alice");
+}
+std::string eve(std::string n) {
+    return eve_slot->call<std::string>(n + " and eve");
+}
+std::string carol(std::string n) {
+    return carol_slot->call<std::string>(n + " and carol");
+}
+} // namespace
+
+TEST(InlineHook, MiddleHookRemovedFromChain) {
+    struct Target {
+        SAFETYHOOK_NOINLINE static std::string fn(std::string name) { return "hello " + name; }
+    };
+
+    SafetyHookInline a, b, c;
+    bob_slot = &a;
+    alice_slot = &b;
+    eve_slot = &c;
+    a = safetyhook::create_inline(Target::fn, bob);   // bottom
+    b = safetyhook::create_inline(Target::fn, alice); // middle
+    c = safetyhook::create_inline(Target::fn, eve);   // top
+
+    EXPECT_EQ(Target::fn("world"), "hello world and eve and alice and bob"sv);
+
+    // Remove the middle hook; the others must remain.
+    b.reset();
+    for (int i = 0; i < 16; ++i) {
+        EXPECT_EQ(Target::fn("world"), "hello world and eve and bob"sv);
+    }
+
+    c.reset();
+    EXPECT_EQ(Target::fn("world"), "hello world and bob"sv);
+
+    a.reset();
+    EXPECT_EQ(Target::fn("world"), "hello world"sv);
+}
+
+TEST(InlineHook, HooksRemovedInArbitraryOrder) {
+    struct Target {
+        SAFETYHOOK_NOINLINE static std::string fn(std::string name) { return "hello " + name; }
+    };
+
+    SafetyHookInline a, b, c, d;
+    bob_slot = &a;
+    alice_slot = &b;
+    eve_slot = &c;
+    carol_slot = &d;
+    a = safetyhook::create_inline(Target::fn, bob);
+    b = safetyhook::create_inline(Target::fn, alice);
+    c = safetyhook::create_inline(Target::fn, eve);
+    d = safetyhook::create_inline(Target::fn, carol);
+
+    EXPECT_EQ(Target::fn("world"), "hello world and carol and eve and alice and bob"sv);
+
+    b.reset(); // middle (alice)
+    EXPECT_EQ(Target::fn("world"), "hello world and carol and eve and bob"sv);
+
+    a.reset(); // bottom (bob)
+    EXPECT_EQ(Target::fn("world"), "hello world and carol and eve"sv);
+
+    d.reset(); // top (carol)
+    EXPECT_EQ(Target::fn("world"), "hello world and eve"sv);
+
+    c.reset(); // last (eve)
+    EXPECT_EQ(Target::fn("world"), "hello world"sv);
+}
+
+TEST(InlineHook, MiddleHookReenabledKeepsItsPlace) {
+    struct Target {
+        SAFETYHOOK_NOINLINE static std::string fn(std::string name) { return "hello " + name; }
+    };
+
+    SafetyHookInline a, b, c;
+    bob_slot = &a;
+    alice_slot = &b;
+    eve_slot = &c;
+    a = safetyhook::create_inline(Target::fn, bob);
+    b = safetyhook::create_inline(Target::fn, alice);
+    c = safetyhook::create_inline(Target::fn, eve);
+
+    ASSERT_TRUE(b.disable().has_value());
+    EXPECT_FALSE(b.enabled());
+    EXPECT_EQ(Target::fn("world"), "hello world and eve and bob"sv);
+    EXPECT_EQ(b.call<std::string>("world"s), "hello world and bob"sv);
+
+    ASSERT_TRUE(b.enable().has_value());
+    EXPECT_EQ(Target::fn("world"), "hello world and eve and alice and bob"sv);
+
+    c.reset();
+    EXPECT_EQ(Target::fn("world"), "hello world and alice and bob"sv);
+
+    a.reset();
+    b.reset();
+    EXPECT_EQ(Target::fn("world"), "hello world"sv);
+}
+
+TEST(InlineHook, HookReenabledAfterHookBelowRemoved) {
+    struct Target {
+        SAFETYHOOK_NOINLINE static std::string fn(std::string name) { return "hello " + name; }
+    };
+
+    SafetyHookInline a, b;
+    bob_slot = &a;
+    alice_slot = &b;
+    a = safetyhook::create_inline(Target::fn, bob);
+    b = safetyhook::create_inline(Target::fn, alice);
+
+    // b's trampoline leads through a's. Remove a while b is disabled.
+    ASSERT_TRUE(b.disable().has_value());
+    a.reset();
+    ASSERT_TRUE(b.enable().has_value());
+
+    EXPECT_EQ(Target::fn("world"), "hello world and alice"sv);
+
+    b.reset();
+    EXPECT_EQ(Target::fn("world"), "hello world"sv);
+}
+
+TEST(InlineHook, StackedHooksWithFreedTrampolinesAreDisabled) {
+    struct Hook {
+        static int fn() { return 2; }
+        static int stacked() { return 3; }
+    };
+
+    Xbyak::CodeGenerator cg{};
+    cg.mov(eax, 1);
+    cg.ret();
+    cg.nop(10, false);
+
+    auto fn = cg.getCode<int (*)()>();
+    auto allocator = safetyhook::Allocator::create();
+    auto hook = SafetyHookInline::create(allocator, fn, Hook::fn);
+    ASSERT_TRUE(hook.has_value());
+    auto stacked = SafetyHookInline::create(allocator, fn, Hook::stacked);
+    ASSERT_TRUE(stacked.has_value());
+    EXPECT_EQ(fn(), 3);
+
+    auto page_size = safetyhook::system_info().page_size;
+    auto* page = safetyhook::align_down(hook->trampoline().data(), page_size);
+#if SAFETYHOOK_OS_WINDOWS
+    ASSERT_NE(VirtualFree(page, page_size, MEM_DECOMMIT), FALSE);
+#elif SAFETYHOOK_OS_LINUX
+    ASSERT_EQ(munmap(page, page_size), 0);
+#endif
+
+    // The trampolines can't be written anymore, but the target can.
+    EXPECT_TRUE(stacked->disable().has_value());
+    EXPECT_TRUE(hook->disable().has_value());
+    EXPECT_FALSE(hook->enabled());
+    EXPECT_EQ(fn(), 1);
+}
+
 TEST(InlineHook, FunctionWithMultipleArgsHooked) {
     struct Target {
         SAFETYHOOK_NOINLINE static int add(int x, int y) { return x + y; }
@@ -377,6 +536,32 @@ TEST(InlineHook, ThreadInRelocatedCodeOfFarHookIsMoved) {
     VirtualFree(reserved, 0, MEM_RELEASE);
 }
 #endif
+
+TEST(InlineHook, ThreadEnteringRemovedHookIsMovedToTheTarget) {
+    struct Hook {
+        static int fn() { return 2; }
+    };
+
+    Xbyak::CodeGenerator cg{};
+    cg.mov(eax, 1);
+    cg.ret();
+    cg.nop(10, false);
+
+    auto* fn = const_cast<uint8_t*>(cg.getCode());
+    auto allocator = safetyhook::Allocator::create();
+    auto hook = SafetyHookInline::create(allocator, fn, Hook::fn);
+    ASSERT_TRUE(hook.has_value());
+    auto stacked = SafetyHookInline::create(allocator, fn, Hook::fn);
+    ASSERT_TRUE(stacked.has_value());
+
+    // The jump to the destination is at the end of the trampoline: a `jmp [address]` and the address, or a `jmp rel32`.
+    auto* tramp = hook->trampoline().data();
+    auto* entry = tramp + hook->trampoline().size() - (SAFETYHOOK_ARCH_X86_64 ? 14 : 5);
+
+    hook->reset();
+    stacked->reset();
+    EXPECT_EQ(where_trap_moves(tramp, fn, entry, 0), fn);
+}
 
 TEST(InlineHook, DestroyingDisabledHookKeepsAnotherHooksTraps) {
     struct Hook {
