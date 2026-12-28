@@ -565,9 +565,8 @@ std::expected<void, InlineHook::Error> InlineHook::enable() {
             return result;
         }
 
-        m_bypassed = false;
-
         if (has_hooks_above()) {
+            m_bypassed = false;
             m_enabled = true;
             return {};
         }
@@ -608,6 +607,7 @@ std::expected<void, InlineHook::Error> InlineHook::enable() {
         return std::unexpected{*error};
     }
 
+    m_bypassed = false;
     m_enabled = true;
 
     return {};
