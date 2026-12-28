@@ -127,15 +127,17 @@ struct Stack {
     InlineHook removed{}; // The hook the entry belongs to, once it's removed.
 };
 
-// By entry. Leaked, since hooks can be destroyed after static variables are.
-std::map<uint8_t*, Stack>& stacks() {
-    static auto* stacks = new std::map<uint8_t*, Stack>{};
-    return *stacks;
-}
+// Nothing is allocated or freed while the mutex is held: the allocator can be hooked too, and disabling that hook waits
+// for the mutex.
+struct Stacks {
+    std::mutex mutex{};
+    std::map<uint8_t*, Stack> by_entry{};
+};
 
-std::mutex& stacks_mutex() {
-    static auto* mutex = new std::mutex{};
-    return *mutex;
+// Leaked, since hooks can be destroyed after static variables are.
+Stacks& stacks() {
+    static auto* stacks = new Stacks{};
+    return *stacks;
 }
 } // namespace
 
@@ -263,12 +265,18 @@ std::expected<void, InlineHook::Error> InlineHook::setup(
 #endif
     }
 
+    auto& [mutex, by_entry] = stacks(); // Always, so it's allocated before there's a hook.
+
     if (JmpE9 jmp{}; m_original_bytes[0] == jmp.opcode) {
         std::copy_n(m_original_bytes.data(), sizeof(jmp), reinterpret_cast<uint8_t*>(&jmp));
         m_below = m_target + sizeof(jmp) + static_cast<int32_t>(jmp.offset);
 
-        std::scoped_lock lock{stacks_mutex()};
-        ++stacks()[m_below].hooks;
+        std::map<uint8_t*, Stack> stack{};
+        stack.try_emplace(m_below);
+
+        std::scoped_lock lock{mutex};
+        by_entry.merge(stack);
+        ++by_entry.find(m_below)->second.hooks;
     }
 
     return {};
@@ -661,8 +669,9 @@ uint8_t* InlineHook::entry() const {
 }
 
 bool InlineHook::has_hooks_above() const {
-    std::scoped_lock lock{stacks_mutex()};
-    return stacks().contains(entry());
+    auto& [mutex, by_entry] = stacks();
+    std::scoped_lock lock{mutex};
+    return by_entry.contains(entry());
 }
 
 std::expected<void, InlineHook::Error> InlineHook::redirect_entry(uint8_t* destination) {
@@ -693,11 +702,13 @@ void InlineHook::destroy() {
         return;
     }
 
+    auto& [mutex, by_entry] = stacks();
+
     if (has_hooks_above()) {
         [[maybe_unused]] auto disable_result = disable();
-        std::scoped_lock stacks_lock{stacks_mutex()};
+        std::scoped_lock stacks_lock{mutex};
 
-        if (auto stack = stacks().find(entry()); stack != stacks().end()) {
+        if (auto stack = by_entry.find(entry()); stack != by_entry.end()) {
             stack->second.removed = std::move(*this);
             return;
         }
@@ -709,12 +720,11 @@ void InlineHook::destroy() {
     m_trampoline.free();
 
     // The hook below may have been removed earlier. If this was the last hook on it, it's destroyed now.
-    InlineHook below{};
-    std::scoped_lock stacks_lock{stacks_mutex()};
+    std::map<uint8_t*, Stack>::node_type below{};
+    std::scoped_lock stacks_lock{mutex};
 
-    if (auto stack = stacks().find(m_below); stack != stacks().end() && --stack->second.hooks == 0) {
-        below = std::move(stack->second.removed);
-        stacks().erase(stack);
+    if (auto stack = by_entry.find(m_below); stack != by_entry.end() && --stack->second.hooks == 0) {
+        below = by_entry.extract(stack);
     }
 }
 } // namespace safetyhook
