@@ -1,3 +1,9 @@
+#include <algorithm>
+#include <chrono>
+#include <iterator>
+#include <optional>
+#include <thread>
+
 #include <gtest/gtest.h>
 #include <safetyhook.hpp>
 
@@ -246,3 +252,43 @@ TEST(MidHook, MidHookReenabledAfterInlineHookBelowRemoved) {
     mid_hook.reset();
     EXPECT_EQ(get(5), 5);
 }
+
+#if SAFETYHOOK_OS_WINDOWS
+TEST(MidHook, StubIsFreedAfterTheHookIsRemoved) {
+    struct Hook {
+        static void fn(SafetyHookContext&) {}
+    };
+
+    const auto page_size = safetyhook::system_info().page_size;
+    auto page = safetyhook::vm_allocate(nullptr, page_size, safetyhook::VM_ACCESS_RWX);
+    auto unrelated = safetyhook::vm_allocate(nullptr, page_size, safetyhook::VM_ACCESS_RWX);
+    ASSERT_TRUE(page.has_value());
+    ASSERT_TRUE(unrelated.has_value());
+    constexpr uint8_t code[]{0xB8, 42, 0, 0, 0, 0xC3}; // mov eax, 42; ret
+    std::copy(std::begin(code), std::end(code), *page);
+    auto fn = reinterpret_cast<int (*)()>(*page);
+    auto allocator = safetyhook::Allocator::create();
+    auto hook_result = SafetyHookMid::create(allocator, fn, Hook::fn);
+    ASSERT_TRUE(hook_result.has_value());
+    std::optional<SafetyHookMid> hook{std::move(*hook_result)};
+    std::thread destroying{};
+    std::optional<safetyhook::Allocation> other{};
+
+    // The hook can't be removed while something else is being patched, so its destructor waits. The target still jumps
+    // to the stub then, and memory that's allocated meanwhile can't be the stub's.
+    auto patched = safetyhook::trap_threads(*unrelated, 1, *unrelated + 0x800, 1, {}, [&] {
+        destroying = std::thread{[&] { hook.reset(); }};
+        std::this_thread::sleep_for(std::chrono::milliseconds{200});
+        other = allocator->allocate(128).value();
+        constexpr uint8_t other_code[]{0xB8, 1, 0, 0, 0, 0xC3}; // mov eax, 1; ret
+        std::copy(std::begin(other_code), std::end(other_code), other->data());
+        EXPECT_EQ(fn(), 42);
+    });
+    destroying.join();
+
+    EXPECT_TRUE(patched.has_value());
+    EXPECT_EQ(fn(), 42);
+    safetyhook::vm_free(*page, page_size);
+    safetyhook::vm_free(*unrelated, page_size);
+}
+#endif
