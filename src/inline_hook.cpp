@@ -336,7 +336,12 @@ std::expected<void, InlineHook::Error> InlineHook::e9_hook(const std::shared_ptr
 
     m_trampoline_size += sizeof(TrampolineEpilogueE9);
 
+#if SAFETYHOOK_ARCH_X86_64
     auto trampoline_allocation = allocator->allocate_near(desired_addresses, m_trampoline_size);
+#elif SAFETYHOOK_ARCH_X86_32
+    // A rel32 wraps around at 4 GB, so it reaches every address and the trampoline can be anywhere.
+    auto trampoline_allocation = allocator->allocate(m_trampoline_size);
+#endif
 
     if (!trampoline_allocation) {
         return std::unexpected{Error::bad_allocation(trampoline_allocation.error())};
