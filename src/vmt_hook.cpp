@@ -58,11 +58,11 @@ std::expected<VmtHook, VmtHook::Error> VmtHook::create(void* object) {
     // Allocate memory for the new VMT.
     auto allocation = Allocator::global()->allocate(size);
 
-    if (!allocation) {
+    if (!allocation.has_value()) {
         return std::unexpected{Error::bad_allocation(allocation.error())};
     }
 
-    hook.m_new_vmt_allocation = std::make_shared<Allocation>(std::move(*allocation));
+    hook.m_new_vmt_allocation = std::make_shared<Allocation>(std::move(allocation.value()));
     hook.m_new_vmt = reinterpret_cast<uint8_t**>(hook.m_new_vmt_allocation->data());
 
     // Copy RTTI header and virtual method pointers.

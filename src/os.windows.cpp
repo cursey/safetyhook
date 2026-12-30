@@ -296,7 +296,7 @@ public:
         return pair != trap->ip_map.end() ? pair->second : nullptr;
     }
 
-    bool is_trapped_page(uint8_t* address) const { return m_pages.contains(align_down(address, m_page_size)); }
+    bool is_trapped_page(uint8_t* address) const { return m_pages.count(align_down(address, m_page_size)) != 0; }
 
     // A page stays trapped even after its trap is replaced, so a fault there that's handled late is still resumed.
     void trap_pages(Pages& pages) { m_pages.merge(pages); }
@@ -604,12 +604,12 @@ std::expected<void, OsError> trap_threads(uint8_t* from, size_t from_size, uint8
 
     // Protect `to` first (if it's written): a thread trapped in `from` is moved there, and has to wait until `run_fn`
     // is done with it.
-    if (auto protected_to = protect_pages(to_pages, new_protect); !protected_to) {
+    if (auto protected_to = protect_pages(to_pages, new_protect); !protected_to.has_value()) {
         stop_patching(false);
         return std::unexpected{protected_to.error()};
     }
 
-    if (auto protected_from = protect_pages(from_pages, new_protect); !protected_from) {
+    if (auto protected_from = protect_pages(from_pages, new_protect); !protected_from.has_value()) {
         restore_pages(to_pages, to_pages.size());
         stop_patching(false);
         return std::unexpected{protected_from.error()};

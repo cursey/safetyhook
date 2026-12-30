@@ -57,8 +57,8 @@ template <typename T>
 /// @param destination The destination function.
 /// @return The VmHook object.
 template <typename T> [[nodiscard]] VmHook create_vm(VmtHook& vmt, size_t index, T destination) {
-    if (auto hook = vmt.hook_method(index, destination)) {
-        return std::move(*hook);
+    if (auto hook = vmt.hook_method(index, destination); hook.has_value()) {
+        return std::move(hook.value());
     } else {
         return {};
     }

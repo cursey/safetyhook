@@ -77,12 +77,12 @@ std::expected<MidHook, MidHook::Error> MidHook::create(
     MidHook hook{};
 
     if (const auto setup_result = hook.setup(allocator, reinterpret_cast<uint8_t*>(target), destination);
-        !setup_result) {
+        !setup_result.has_value()) {
         return std::unexpected{setup_result.error()};
     }
 
     if (!(flags & StartDisabled)) {
-        if (auto enable_result = hook.enable(); !enable_result) {
+        if (auto enable_result = hook.enable(); !enable_result.has_value()) {
             return std::unexpected{enable_result.error()};
         }
     }
@@ -119,11 +119,11 @@ std::expected<void, MidHook::Error> MidHook::setup(
 
     auto stub_allocation = allocator->allocate(asm_data.size());
 
-    if (!stub_allocation) {
+    if (!stub_allocation.has_value()) {
         return std::unexpected{Error::bad_allocation(stub_allocation.error())};
     }
 
-    m_stub = std::move(*stub_allocation);
+    m_stub = std::move(stub_allocation.value());
 
     std::copy(asm_data.begin(), asm_data.end(), m_stub.data());
 
@@ -139,12 +139,12 @@ std::expected<void, MidHook::Error> MidHook::setup(
 
     auto hook_result = InlineHook::create(allocator, m_target, m_stub.data(), InlineHook::StartDisabled);
 
-    if (!hook_result) {
+    if (!hook_result.has_value()) {
         m_stub.free();
         return std::unexpected{Error::bad_inline_hook(hook_result.error())};
     }
 
-    m_hook = std::move(*hook_result);
+    m_hook = std::move(hook_result.value());
 
 #if SAFETYHOOK_ARCH_X86_64
     store(m_stub.data() + sizeof(asm_data) - 8, m_hook.trampoline().data());
@@ -156,7 +156,7 @@ std::expected<void, MidHook::Error> MidHook::setup(
 }
 
 std::expected<void, MidHook::Error> MidHook::enable() {
-    if (auto enable_result = m_hook.enable(); !enable_result) {
+    if (auto enable_result = m_hook.enable(); !enable_result.has_value()) {
         return std::unexpected{Error::bad_inline_hook(enable_result.error())};
     }
 
@@ -164,7 +164,7 @@ std::expected<void, MidHook::Error> MidHook::enable() {
 }
 
 std::expected<void, MidHook::Error> MidHook::disable() {
-    if (auto disable_result = m_hook.disable(); !disable_result) {
+    if (auto disable_result = m_hook.disable(); !disable_result.has_value()) {
         return std::unexpected{Error::bad_inline_hook(disable_result.error())};
     }
 

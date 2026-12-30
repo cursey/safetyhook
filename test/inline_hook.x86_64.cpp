@@ -46,7 +46,7 @@ TEST(InlineHookX64, FunctionWithRIPRelativeOperandIsHooked) {
 
     ASSERT_TRUE(hook_result.has_value());
 
-    hook = std::move(*hook_result);
+    hook = std::move(hook_result.value());
 
     EXPECT_EQ(fn(), "Hello, world!"sv);
 
@@ -91,7 +91,7 @@ TEST(InlineHookX64, FunctionWithNoNearbyMemoryIsHooked) {
 
     ASSERT_TRUE(hook_result.has_value());
 
-    hook = std::move(*hook_result);
+    hook = std::move(hook_result.value());
 
     EXPECT_EQ(fn(2), 8);
     EXPECT_EQ(fn(3), 27);

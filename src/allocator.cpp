@@ -123,22 +123,22 @@ std::expected<Allocation, Allocator::Error> Allocator::internal_allocate_near(
     auto allocation_size = align_up(aligned_size, system_info().allocation_granularity);
     auto allocation_address = allocate_nearby_memory(desired_addresses, allocation_size, aligned_size, max_distance);
 
-    if (!allocation_address) {
+    if (!allocation_address.has_value()) {
         return std::unexpected{allocation_address.error()};
     }
 
     auto& allocation = m_memory.emplace_back(new Memory);
 
-    allocation->address = *allocation_address;
+    allocation->address = allocation_address.value();
     allocation->size = allocation_size;
     allocation->freelist = std::make_unique<FreeNode>();
-    allocation->freelist->start = *allocation_address + aligned_size;
-    allocation->freelist->end = *allocation_address + allocation_size;
+    allocation->freelist->start = allocation_address.value() + aligned_size;
+    allocation->freelist->end = allocation_address.value() + allocation_size;
 
     // Same here: the memory can be at an address that held other code before.
-    forget_traps(*allocation_address, aligned_size);
+    forget_traps(allocation_address.value(), aligned_size);
 
-    return Allocation{shared_from_this(), *allocation_address, size};
+    return Allocation{shared_from_this(), allocation_address.value(), size};
 }
 
 void Allocator::internal_free(uint8_t* address, size_t size) {
@@ -195,7 +195,7 @@ void Allocator::combine_adjacent_freenodes(Memory& memory) {
 std::expected<uint8_t*, Allocator::Error> Allocator::allocate_nearby_memory(
     const std::vector<uint8_t*>& desired_addresses, size_t size, size_t used_size, size_t max_distance) {
     if (desired_addresses.empty()) {
-        if (auto result = vm_allocate(nullptr, size, VM_ACCESS_RWX)) {
+        if (auto result = vm_allocate(nullptr, size, VM_ACCESS_RWX); result.has_value()) {
             return result.value();
         }
 
@@ -251,7 +251,7 @@ std::expected<uint8_t*, Allocator::Error> Allocator::allocate_nearby_memory(
         p >= search_start && in_range(p, desired_addresses, max_distance);) {
         auto result = vm_query(p);
 
-        if (!result) {
+        if (!result.has_value()) {
             break;
         }
 
@@ -291,7 +291,7 @@ std::expected<uint8_t*, Allocator::Error> Allocator::allocate_nearby_memory(
         p += align_up(mbi.size, si.allocation_granularity)) {
         auto result = vm_query(p);
 
-        if (!result) {
+        if (!result.has_value()) {
             break;
         }
 

@@ -195,12 +195,12 @@ std::expected<InlineHook, InlineHook::Error> InlineHook::create(
 
     if (const auto setup_result =
             hook.setup(allocator, reinterpret_cast<uint8_t*>(target), reinterpret_cast<uint8_t*>(destination));
-        !setup_result) {
+        !setup_result.has_value()) {
         return std::unexpected{setup_result.error()};
     }
 
     if (!(flags & StartDisabled)) {
-        if (auto enable_result = hook.enable(); !enable_result) {
+        if (auto enable_result = hook.enable(); !enable_result.has_value()) {
             return std::unexpected{enable_result.error()};
         }
     }
@@ -255,9 +255,9 @@ std::expected<void, InlineHook::Error> InlineHook::setup(
     m_target = target;
     m_destination = destination;
 
-    if (auto e9_result = e9_hook(allocator); !e9_result) {
+    if (auto e9_result = e9_hook(allocator); !e9_result.has_value()) {
 #if SAFETYHOOK_ARCH_X86_64
-        if (auto ff_result = ff_hook(allocator); !ff_result) {
+        if (auto ff_result = ff_hook(allocator); !ff_result.has_value()) {
             return ff_result;
         }
 #elif SAFETYHOOK_ARCH_X86_32
@@ -288,7 +288,9 @@ std::expected<void, InlineHook::Error> InlineHook::e9_hook(const std::shared_ptr
     m_ips_to_trampoline.clear();
     m_ips_to_original.clear();
 
+#if SAFETYHOOK_ARCH_X86_64
     std::vector<uint8_t*> desired_addresses{m_target};
+#endif
     std::vector<std::pair<uint8_t*, size_t>> relocated_offsets{}; // Original instruction -> offset in the trampoline.
     ZydisDecodedInstruction ix{};
 
@@ -320,17 +322,19 @@ std::expected<void, InlineHook::Error> InlineHook::e9_hook(const std::shared_ptr
 #endif
 
         if (is_relative) {
-            if (ix.raw.disp.size == 32) {
-                const auto target_address = ip + ix.length + static_cast<int32_t>(ix.raw.disp.value);
-                desired_addresses.emplace_back(target_address);
-            } else if (ix.raw.imm[0].size == 32 ||
-                       ((ix.meta.category == ZYDIS_CATEGORY_COND_BR || ix.meta.category == ZYDIS_CATEGORY_UNCOND_BR) &&
-                           ix.meta.branch_type == ZYDIS_BRANCH_TYPE_SHORT)) {
-                const auto target_address = ip + ix.length + static_cast<int32_t>(ix.raw.imm[0].value.s);
-                desired_addresses.emplace_back(target_address);
-            } else {
+            const auto has_disp32 = ix.raw.disp.size == 32;
+            const auto is_short_branch =
+                (ix.meta.category == ZYDIS_CATEGORY_COND_BR || ix.meta.category == ZYDIS_CATEGORY_UNCOND_BR) &&
+                ix.meta.branch_type == ZYDIS_BRANCH_TYPE_SHORT;
+
+            if (!has_disp32 && ix.raw.imm[0].size != 32 && !is_short_branch) {
                 return std::unexpected{Error::unsupported_instruction_in_trampoline(ip)};
             }
+
+#if SAFETYHOOK_ARCH_X86_64
+            const auto offset = has_disp32 ? ix.raw.disp.value : ix.raw.imm[0].value.s;
+            desired_addresses.emplace_back(ip + ix.length + static_cast<int32_t>(offset));
+#endif
         }
     }
 
@@ -343,11 +347,11 @@ std::expected<void, InlineHook::Error> InlineHook::e9_hook(const std::shared_ptr
     auto trampoline_allocation = allocator->allocate(m_trampoline_size);
 #endif
 
-    if (!trampoline_allocation) {
+    if (!trampoline_allocation.has_value()) {
         return std::unexpected{Error::bad_allocation(trampoline_allocation.error())};
     }
 
-    m_trampoline = std::move(*trampoline_allocation);
+    m_trampoline = std::move(trampoline_allocation.value());
 
     auto* tramp_ip = m_trampoline.data();
 
@@ -466,7 +470,7 @@ std::expected<void, InlineHook::Error> InlineHook::e9_hook(const std::shared_ptr
     auto dst = m_target + m_original_bytes.size();
     m_ips_to_original.emplace_back(src, dst);
 
-    if (auto result = emit_jmp_e9(src, dst); !result) {
+    if (auto result = emit_jmp_e9(src, dst); !result.has_value()) {
         return std::unexpected{result.error()};
     }
 
@@ -479,11 +483,11 @@ std::expected<void, InlineHook::Error> InlineHook::e9_hook(const std::shared_ptr
 #if SAFETYHOOK_ARCH_X86_64
     auto data = reinterpret_cast<uint8_t*>(&trampoline_epilogue->destination_address);
 
-    if (auto result = emit_jmp_ff(src, dst, data); !result) {
+    if (auto result = emit_jmp_ff(src, dst, data); !result.has_value()) {
         return std::unexpected{result.error()};
     }
 #elif SAFETYHOOK_ARCH_X86_32
-    if (auto result = emit_jmp_e9(src, dst); !result) {
+    if (auto result = emit_jmp_e9(src, dst); !result.has_value()) {
         return std::unexpected{result.error()};
     }
 #endif
@@ -521,11 +525,11 @@ std::expected<void, InlineHook::Error> InlineHook::ff_hook(const std::shared_ptr
 
     auto trampoline_allocation = allocator->allocate(m_trampoline_size);
 
-    if (!trampoline_allocation) {
+    if (!trampoline_allocation.has_value()) {
         return std::unexpected{Error::bad_allocation(trampoline_allocation.error())};
     }
 
-    m_trampoline = std::move(*trampoline_allocation);
+    m_trampoline = std::move(trampoline_allocation.value());
 
     std::copy(m_original_bytes.begin(), m_original_bytes.end(), m_trampoline.data());
 
@@ -548,7 +552,7 @@ std::expected<void, InlineHook::Error> InlineHook::ff_hook(const std::shared_ptr
     auto data = reinterpret_cast<uint8_t*>(&trampoline_epilogue->original_address);
     m_ips_to_original.emplace_back(src, dst);
 
-    if (auto result = emit_jmp_ff(src, dst, data); !result) {
+    if (auto result = emit_jmp_ff(src, dst, data); !result.has_value()) {
         return std::unexpected{result.error()};
     }
 
@@ -566,7 +570,7 @@ std::expected<void, InlineHook::Error> InlineHook::enable() {
     }
 
     if (m_bypassed) {
-        if (auto result = redirect_entry(m_destination); !result) {
+        if (auto result = redirect_entry(m_destination); !result.has_value()) {
             return result;
         }
 
@@ -587,7 +591,7 @@ std::expected<void, InlineHook::Error> InlineHook::enable() {
 
             if (auto result = emit_jmp_e9(m_target,
                     reinterpret_cast<uint8_t*>(&trampoline_epilogue->jmp_to_destination), m_original_bytes.size());
-                !result) {
+                !result.has_value()) {
                 error = result.error();
             }
         }
@@ -595,7 +599,7 @@ std::expected<void, InlineHook::Error> InlineHook::enable() {
 #if SAFETYHOOK_ARCH_X86_64
         if (m_type == Type::FF) {
             if (auto result = emit_jmp_ff(m_target, m_destination, m_target + sizeof(JmpFF), m_original_bytes.size());
-                !result) {
+                !result.has_value()) {
                 error = result.error();
             }
         }
@@ -604,11 +608,11 @@ std::expected<void, InlineHook::Error> InlineHook::enable() {
 
     if (auto result = trap_threads(
             m_target, m_original_bytes.size(), m_trampoline.data(), m_trampoline_size, m_ips_to_trampoline, emit_jmp);
-        !result) {
+        !result.has_value()) {
         return std::unexpected{Error::failed_to_unprotect(m_target)};
     }
 
-    if (error) {
+    if (error.has_value()) {
         return std::unexpected{*error};
     }
 
@@ -626,7 +630,7 @@ std::expected<void, InlineHook::Error> InlineHook::disable() {
     }
 
     // If the trampoline was freed by other code, the target is restored at least.
-    if (has_hooks_above() && redirect_entry(m_trampoline.data())) {
+    if (has_hooks_above() && redirect_entry(m_trampoline.data()).has_value()) {
         m_enabled = false;
         m_bypassed = true;
 
@@ -650,11 +654,11 @@ std::expected<void, InlineHook::Error> InlineHook::unhook(const std::vector<std:
 
     // Other code can free the trampoline while the target is still there. No thread can run in it then, so only the
     // target is patched. A failed `trap_threads` hasn't changed anything, so it can be called again.
-    if (!result && restore) {
+    if (!result.has_value() && restore) {
         result = trap_threads(m_target, m_original_bytes.size(), m_target, m_original_bytes.size(), {}, restore);
     }
 
-    if (!result) {
+    if (!result.has_value()) {
         return std::unexpected{Error::failed_to_unprotect(m_target)};
     }
 
@@ -676,7 +680,7 @@ uint8_t* InlineHook::entry() const {
 bool InlineHook::has_hooks_above() const {
     auto& [mutex, by_entry] = stacks();
     std::scoped_lock lock{mutex};
-    return by_entry.contains(entry());
+    return by_entry.count(entry()) != 0;
 }
 
 std::expected<void, InlineHook::Error> InlineHook::redirect_entry(uint8_t* destination) {
@@ -690,7 +694,7 @@ std::expected<void, InlineHook::Error> InlineHook::redirect_entry(uint8_t* desti
 
     if (auto result = trap_threads(
             m_target, m_original_bytes.size(), m_trampoline.data(), m_trampoline_size, m_ips_to_trampoline, write);
-        !result) {
+        !result.has_value()) {
         return std::unexpected{Error::failed_to_unprotect(m_target)};
     }
 
