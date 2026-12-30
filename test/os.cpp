@@ -83,11 +83,11 @@ TEST(Os, ProtectionIsKeptForEachPage) {
     const auto old_protections = safetyhook::vm_protect(first_page + 8, page_size, safetyhook::VM_ACCESS_RWX);
     ASSERT_TRUE(old_protections.has_value());
     ASSERT_EQ(old_protections->size(), 2u);
-    EXPECT_EQ((*old_protections)[0].address, first_page);
-    EXPECT_EQ((*old_protections)[1].address, second_page);
+    EXPECT_EQ(old_protections.value()[0].address, first_page);
+    EXPECT_EQ(old_protections.value()[1].address, second_page);
     EXPECT_TRUE(safetyhook::vm_is_writable(first_page, 2 * page_size));
 
-    for (const auto& old_protection : *old_protections) {
+    for (const auto& old_protection : old_protections.value()) {
         ASSERT_TRUE(
             safetyhook::vm_protect(old_protection.address, old_protection.size, old_protection.protect).has_value());
     }

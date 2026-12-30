@@ -29,11 +29,11 @@ UnprotectMemory& UnprotectMemory::operator=(UnprotectMemory&& other) noexcept {
 std::optional<UnprotectMemory> unprotect(uint8_t* address, size_t size) {
     auto old_protections = vm_protect(address, size, VM_ACCESS_RWX);
 
-    if (!old_protections) {
+    if (!old_protections.has_value()) {
         return std::nullopt;
     }
 
-    return UnprotectMemory{std::move(*old_protections)};
+    return UnprotectMemory{std::move(old_protections.value())};
 }
 
 } // namespace safetyhook

@@ -37,7 +37,7 @@ TEST(InlineHook, FunctionWithFarTrampolineIsHooked) {
     auto fn = reinterpret_cast<int (*)()>(target);
     auto hook_result = SafetyHookInline::create(allocator, fn, Hook::fn);
     ASSERT_TRUE(hook_result.has_value());
-    hook = std::move(*hook_result);
+    hook = std::move(hook_result.value());
 
     EXPECT_EQ(hook.trampoline().address(), block + 16);
     EXPECT_EQ(fn(), 43);

@@ -29,13 +29,13 @@ TEST(VmtHook, VMTHookAnObjectInstance) {
 
     ASSERT_TRUE(vmt_result.has_value());
 
-    target_hook = std::move(*vmt_result);
+    target_hook = std::move(vmt_result.value());
 
     auto vm_result = target_hook.hook_method(1 + VMT_OFFSET, &Hook::hooked_add_42);
 
     ASSERT_TRUE(vm_result.has_value());
 
-    add_42_hook_storage = std::move(*vm_result);
+    add_42_hook_storage = std::move(vm_result.value());
 
     EXPECT_EQ(target->add_42(1), 1380);
 
@@ -69,13 +69,13 @@ TEST(VmtHook, ResettingTheVMTHookRemovesAllVMHooksForThatObject) {
 
     ASSERT_TRUE(vmt_result.has_value());
 
-    target_hook = std::move(*vmt_result);
+    target_hook = std::move(vmt_result.value());
 
     auto vm_result = target_hook.hook_method(1 + VMT_OFFSET, &Hook::hooked_add_42);
 
     ASSERT_TRUE(vm_result.has_value());
 
-    add_42_hook_storage = std::move(*vm_result);
+    add_42_hook_storage = std::move(vm_result.value());
 
     EXPECT_EQ(target->add_42(1), 1380);
 
@@ -83,7 +83,7 @@ TEST(VmtHook, ResettingTheVMTHookRemovesAllVMHooksForThatObject) {
 
     ASSERT_TRUE(vm_result.has_value());
 
-    add_43_hook_storage = std::move(*vm_result);
+    add_43_hook_storage = std::move(vm_result.value());
 
     EXPECT_EQ(target->add_43(1), 1381);
 
@@ -115,13 +115,13 @@ TEST(VmtHook, VMTHookingAnObjectMaintainsCorrectRTTI) {
 
     ASSERT_TRUE(vmt_result.has_value());
 
-    target_hook = std::move(*vmt_result);
+    target_hook = std::move(vmt_result.value());
 
     auto vm_result = target_hook.hook_method(1 + VMT_OFFSET, &Hook::hooked_add_42);
 
     ASSERT_TRUE(vm_result.has_value());
 
-    add_42_hook_storage = std::move(*vm_result);
+    add_42_hook_storage = std::move(vm_result.value());
 
     EXPECT_EQ(target->add_42(1), 1380);
     EXPECT_NE(dynamic_cast<SingleInterface*>(target.get()), nullptr);
@@ -148,13 +148,13 @@ TEST(VmtHook, CanSafelyDestroyVmtHookAfterObjectIsDeleted) {
 
     ASSERT_TRUE(vmt_result.has_value());
 
-    target_hook = std::move(*vmt_result);
+    target_hook = std::move(vmt_result.value());
 
     auto vm_result = target_hook.hook_method(1 + VMT_OFFSET, &Hook::hooked_add_42);
 
     ASSERT_TRUE(vm_result.has_value());
 
-    add_42_hook_storage = std::move(*vm_result);
+    add_42_hook_storage = std::move(vm_result.value());
 
     EXPECT_EQ(target->add_42(1), 1380);
 
@@ -184,13 +184,13 @@ TEST(VmtHook, CanApplyAnExistingVMTHookToMoreThanOneObject) {
 
     ASSERT_TRUE(vmt_result.has_value());
 
-    target_hook = std::move(*vmt_result);
+    target_hook = std::move(vmt_result.value());
 
     auto vm_result = target_hook.hook_method(1 + VMT_OFFSET, &Hook::hooked_add_42);
 
     ASSERT_TRUE(vm_result.has_value());
 
-    add_42_hook_storage = std::move(*vm_result);
+    add_42_hook_storage = std::move(vm_result.value());
 
     target_hook.apply(target0.get());
     target_hook.apply(target1.get());
@@ -232,13 +232,13 @@ TEST(VmtHook, CanRemoveAnObjectThatWasPreviouslyVMTHooked) {
 
     ASSERT_TRUE(vmt_result.has_value());
 
-    target_hook = std::move(*vmt_result);
+    target_hook = std::move(vmt_result.value());
 
     auto vm_result = target_hook.hook_method(1 + VMT_OFFSET, &Hook::hooked_add_42);
 
     ASSERT_TRUE(vm_result.has_value());
 
-    add_42_hook_storage = std::move(*vm_result);
+    add_42_hook_storage = std::move(vm_result.value());
 
     target_hook.apply(target0.get());
     target_hook.apply(target1.get());
@@ -323,11 +323,11 @@ TEST(VmtHook, VMTHookPreservesDynamicCastWithCrossCast) {
 
     auto vmt_result = SafetyHookVmt::create(base2);
     ASSERT_TRUE(vmt_result.has_value());
-    base2_hook = std::move(*vmt_result);
+    base2_hook = std::move(vmt_result.value());
 
     auto vm_result = base2_hook.hook_method(1 + VMT_OFFSET, &Hook::hooked_add_1337);
     ASSERT_TRUE(vm_result.has_value());
-    add_1337_hook_storage = std::move(*vm_result);
+    add_1337_hook_storage = std::move(vm_result.value());
 
     EXPECT_EQ(base2->add_1337(1), 1380);
 

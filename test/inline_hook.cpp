@@ -50,7 +50,7 @@ TEST(InlineHook, FunctionHookedMultipleTimes) {
 
     ASSERT_TRUE(hook0_result.has_value());
 
-    hook0 = std::move(*hook0_result);
+    hook0 = std::move(hook0_result.value());
 
     EXPECT_EQ(Target::fn("world"), "hello world and bob"sv);
 
@@ -67,7 +67,7 @@ TEST(InlineHook, FunctionHookedMultipleTimes) {
 
     ASSERT_TRUE(hook1_result.has_value());
 
-    hook1 = std::move(*hook1_result);
+    hook1 = std::move(hook1_result.value());
 
     EXPECT_EQ(Target::fn("world"), "hello world and alice and bob"sv);
 
@@ -84,7 +84,7 @@ TEST(InlineHook, FunctionHookedMultipleTimes) {
 
     ASSERT_TRUE(hook2_result.has_value());
 
-    hook2 = std::move(*hook2_result);
+    hook2 = std::move(hook2_result.value());
 
     EXPECT_EQ(Target::fn("world"), "hello world and eve and alice and bob"sv);
 
@@ -101,7 +101,7 @@ TEST(InlineHook, FunctionHookedMultipleTimes) {
 
     ASSERT_TRUE(hook3_result.has_value());
 
-    hook3 = std::move(*hook3_result);
+    hook3 = std::move(hook3_result.value());
 
     EXPECT_EQ(Target::fn("world"), "hello world and carol and eve and alice and bob"sv);
 
@@ -294,7 +294,7 @@ TEST(InlineHook, FunctionWithMultipleArgsHooked) {
 
     ASSERT_TRUE(add_hook_result.has_value());
 
-    add_hook = std::move(*add_hook_result);
+    add_hook = std::move(add_hook_result.value());
 
     EXPECT_EQ(add(3, 4), 14);
 
@@ -370,7 +370,7 @@ TEST(InlineHook, ActiveFunctionIsHookedAndUnhooked) {
         FAIL() << "Failed to create inline hook.";
     }
 
-    hook = std::move(*hook_result);
+    hook = std::move(hook_result.value());
 
     if (!hook.enable().has_value()) {
         stop_worker();
@@ -769,13 +769,13 @@ TEST(InlineHook, LateFaultIsResumedAfterItsTrapIsReplaced) {
 
     // Like unhooking and then hooking something whose trampoline reuses the old one's memory: the second trap's `to`
     // overlaps the first trap's `from`, so it replaces that trap.
-    ASSERT_TRUE(safetyhook::trap_threads(*from, 1, *to, 1, {}, [] {}).has_value());
-    ASSERT_TRUE(safetyhook::trap_threads(*other, 1, *from, 1, {}, [] {}).has_value());
+    ASSERT_TRUE(safetyhook::trap_threads(from.value(), 1, to.value(), 1, {}, [] {}).has_value());
+    ASSERT_TRUE(safetyhook::trap_threads(other.value(), 1, from.value(), 1, {}, [] {}).has_value());
 
     // A fault from the first patch on its `to` page that's only handled now still has to be resumed.
-    EXPECT_FALSE(is_passed_on(*to));
+    EXPECT_FALSE(is_passed_on(to.value()));
 
-    for (auto* page : {*from, *to, *other}) {
+    for (auto* page : {from.value(), to.value(), other.value()}) {
         safetyhook::forget_traps(page, page_size);
         safetyhook::vm_free(page, page_size);
     }
@@ -808,7 +808,7 @@ TEST(InlineHook, VirtualProtectIsHookedAndUnhooked) {
     auto original_protect = protect_of(target);
     auto hook_result = SafetyHookInline::create(target, Hook::fn, SafetyHookInline::StartDisabled);
     ASSERT_TRUE(hook_result.has_value());
-    hook = std::move(*hook_result);
+    hook = std::move(hook_result.value());
     ASSERT_TRUE(hook.enable().has_value());
 
     EXPECT_EQ(protect_of(target), original_protect);
@@ -851,12 +851,12 @@ TEST(InlineHook, DisabledHookIsDestroyedWhileVirtualProtectIsHooked) {
         if (mid) {
             auto hook_result = SafetyHookMid::create(allocator, vp, Hook::mid);
             ASSERT_TRUE(hook_result.has_value());
-            vp_mid = std::move(*hook_result);
+            vp_mid = std::move(hook_result.value());
         } else {
             // Assigned before it's enabled, since safetyhook calls `VirtualProtect` right after it writes the jmp.
             auto hook_result = SafetyHookInline::create(allocator, vp, Hook::vp, SafetyHookInline::StartDisabled);
             ASSERT_TRUE(hook_result.has_value());
-            vp_inline = std::move(*hook_result);
+            vp_inline = std::move(hook_result.value());
             vp_ptr = &vp_inline;
             ASSERT_TRUE(vp_inline.enable().has_value());
             EXPECT_EQ(safetyhook::align_down(vp_inline.trampoline().data(), 0x1000),
@@ -952,7 +952,7 @@ TEST(InlineHook, HookedVirtualQueryDoesNotDeadlockTheTrapHandler) {
     auto hook_result =
         SafetyHookInline::create(reinterpret_cast<void*>(&VirtualQuery), Hook::fn, SafetyHookInline::StartDisabled);
     ASSERT_TRUE(hook_result.has_value());
-    hook = std::move(*hook_result);
+    hook = std::move(hook_result.value());
     ASSERT_TRUE(hook.enable().has_value());
 
     std::thread faulting_thread{[] {
@@ -1020,20 +1020,21 @@ TEST(InlineHook, NewTrapReplacesOlderTrapsOverlappingItsSource) {
     // Forget what earlier tests left on these pages (e.g. a freed trampoline's trap), like the allocator does with
     // memory it hands out. Traps on `new_to` that send threads somewhere other than `ip` are kept, so a leftover one
     // could decide where the thread goes.
-    for (auto* page : {*from, *old_to, *new_to}) {
+    for (auto* page : {from.value(), old_to.value(), new_to.value()}) {
         safetyhook::forget_traps(page, page_size);
         std::fill_n(page, page_size, static_cast<uint8_t>(0xC3));
     }
 
     // The older trap covers 16 bytes from `from`, and the code at `from + 5` is patched again. That trap describes code
     // that's being replaced, so it must not decide where a thread at `from + 5` goes.
-    auto* ip = *from + 5;
-    ASSERT_TRUE(safetyhook::trap_threads(*from, 16, *old_to, 16, {{ip, *old_to}}, [] {}).has_value());
-    ASSERT_TRUE(safetyhook::trap_threads(ip, 5, *new_to, 16, {{ip, *new_to}}, [] {}).has_value());
+    auto* ip = from.value() + 5;
+    ASSERT_TRUE(
+        safetyhook::trap_threads(from.value(), 16, old_to.value(), 16, {{ip, old_to.value()}}, [] {}).has_value());
+    ASSERT_TRUE(safetyhook::trap_threads(ip, 5, new_to.value(), 16, {{ip, new_to.value()}}, [] {}).has_value());
 
-    EXPECT_EQ(where_trap_moves(ip, *new_to, ip, 1), *new_to);
+    EXPECT_EQ(where_trap_moves(ip, new_to.value(), ip, 1), new_to.value());
 
-    for (auto* page : {*from, *old_to, *new_to}) {
+    for (auto* page : {from.value(), old_to.value(), new_to.value()}) {
         safetyhook::forget_traps(page, page_size);
         safetyhook::vm_free(page, page_size);
     }
@@ -1073,12 +1074,12 @@ TEST(InlineHook, DisabledHookIsNotMovedByTrapOfFreedTrampoline) {
     auto page_size = safetyhook::system_info().page_size;
     auto scratch = safetyhook::vm_allocate(nullptr, page_size, safetyhook::VM_ACCESS_RWX);
     ASSERT_TRUE(scratch.has_value());
-    ASSERT_TRUE(safetyhook::trap_threads(*scratch, 1, freed + 0x200, 1, {}, [] {}).has_value());
+    ASSERT_TRUE(safetyhook::trap_threads(scratch.value(), 1, freed + 0x200, 1, {}, [] {}).has_value());
 
     // A thread calling `b`'s trampoline while the page is patched again has to wait there, not be sent to `a`.
     EXPECT_EQ(where_trap_moves(freed, a, freed, 1), nullptr);
 
-    safetyhook::vm_free(*scratch, page_size);
+    safetyhook::vm_free(scratch.value(), page_size);
 }
 #endif
 
@@ -1118,7 +1119,7 @@ TEST(InlineHook, FunctionSharingAPageWithItsTrampolineStaysExecutable) {
         auto fn = reinterpret_cast<int (*)()>(target);
         auto hook_result = SafetyHookInline::create(allocator, fn, Hook::fn);
         ASSERT_TRUE(hook_result.has_value());
-        hook = std::move(*hook_result);
+        hook = std::move(hook_result.value());
         ASSERT_EQ(hook.trampoline().data(), start);
 
         ASSERT_TRUE(safetyhook::vm_is_executable(target));
@@ -1149,13 +1150,13 @@ TEST(InlineHook, HookOnFreedMemoryFailsToEnableAndDisable) {
         ASSERT_TRUE(page.has_value());
 
         constexpr uint8_t mov_eax_1_ret[]{0xB8, 0x01, 0x00, 0x00, 0x00, 0xC3};
-        std::copy(std::begin(mov_eax_1_ret), std::end(mov_eax_1_ret), *page);
+        std::copy(std::begin(mov_eax_1_ret), std::end(mov_eax_1_ret), page.value());
 
         auto flags = enabled ? SafetyHookInline::Default : SafetyHookInline::StartDisabled;
-        auto hook = SafetyHookInline::create(*page, Hook::fn, flags);
+        auto hook = SafetyHookInline::create(page.value(), Hook::fn, flags);
         ASSERT_TRUE(hook.has_value());
 
-        safetyhook::vm_free(*page, page_size);
+        safetyhook::vm_free(page.value(), page_size);
 
         auto result = enabled ? hook->disable() : hook->enable();
 
@@ -1207,22 +1208,22 @@ TEST(TrapThreads, EachPageGetsItsOwnProtectionBack) {
         SCOPED_TRACE(from_on_second_page ? "from on the second page" : "from elsewhere");
         auto pages = safetyhook::vm_allocate(nullptr, page_size * 2, safetyhook::VM_ACCESS_RWX);
         ASSERT_TRUE(pages.has_value());
-        ASSERT_TRUE(safetyhook::vm_protect(*pages + page_size, page_size, safetyhook::VM_ACCESS_RX).has_value());
+        ASSERT_TRUE(safetyhook::vm_protect(pages.value() + page_size, page_size, safetyhook::VM_ACCESS_RX).has_value());
 
-        auto* to = *pages + page_size - 4;
-        auto* from = from_on_second_page ? *pages + page_size + 4 : *elsewhere;
+        auto* to = pages.value() + page_size - 4;
+        auto* from = from_on_second_page ? pages.value() + page_size + 4 : elsewhere.value();
         ASSERT_TRUE(safetyhook::trap_threads(from, 4, to, 8, {}, [] {}).has_value());
 
-        auto first = safetyhook::vm_query(*pages);
-        auto second = safetyhook::vm_query(*pages + page_size);
+        auto first = safetyhook::vm_query(pages.value());
+        auto second = safetyhook::vm_query(pages.value() + page_size);
         ASSERT_TRUE(first.has_value());
         ASSERT_TRUE(second.has_value());
         EXPECT_TRUE(first->access.write && first->access.execute);
         EXPECT_TRUE(!second->access.write && second->access.execute);
-        safetyhook::vm_free(*pages, page_size * 2);
+        safetyhook::vm_free(pages.value(), page_size * 2);
     }
 
-    safetyhook::vm_free(*elsewhere, page_size);
+    safetyhook::vm_free(elsewhere.value(), page_size);
 }
 
 #if SAFETYHOOK_OS_LINUX
@@ -1237,18 +1238,18 @@ TEST(InlineHook, HookOnPartlyFreedMemoryStaysUnwritable) {
     auto pages = safetyhook::vm_allocate(nullptr, page_size * 2, safetyhook::VM_ACCESS_RWX);
     ASSERT_TRUE(pages.has_value());
 
-    auto* target = *pages + page_size - 3;
+    auto* target = pages.value() + page_size - 3;
     constexpr uint8_t mov_eax_1_ret[]{0xB8, 0x01, 0x00, 0x00, 0x00, 0xC3};
     std::copy(std::begin(mov_eax_1_ret), std::end(mov_eax_1_ret), target);
-    ASSERT_TRUE(safetyhook::vm_protect(*pages, page_size * 2, safetyhook::VM_ACCESS_RX).has_value());
+    ASSERT_TRUE(safetyhook::vm_protect(pages.value(), page_size * 2, safetyhook::VM_ACCESS_RX).has_value());
 
     auto hook = SafetyHookInline::create(target, Hook::fn, SafetyHookInline::StartDisabled);
     ASSERT_TRUE(hook.has_value());
-    safetyhook::vm_free(*pages + page_size, page_size);
+    safetyhook::vm_free(pages.value() + page_size, page_size);
 
     EXPECT_FALSE(hook->enable().has_value());
-    EXPECT_FALSE(safetyhook::vm_is_writable(*pages, 1));
-    safetyhook::vm_free(*pages, page_size);
+    EXPECT_FALSE(safetyhook::vm_is_writable(pages.value(), 1));
+    safetyhook::vm_free(pages.value(), page_size);
 }
 
 TEST(VmProtect, PartlyFreedRangeChangesNothing) {
@@ -1257,16 +1258,16 @@ TEST(VmProtect, PartlyFreedRangeChangesNothing) {
     auto page_size = safetyhook::system_info().page_size;
     auto pages = safetyhook::vm_allocate(nullptr, page_size * 3, safetyhook::VM_ACCESS_RWX);
     ASSERT_TRUE(pages.has_value());
-    ASSERT_TRUE(safetyhook::vm_protect(*pages, page_size, safetyhook::VM_ACCESS_RX).has_value());
-    ASSERT_TRUE(safetyhook::vm_protect(*pages + page_size, page_size, safetyhook::VM_ACCESS_R).has_value());
-    safetyhook::vm_free(*pages + page_size * 2, page_size);
+    ASSERT_TRUE(safetyhook::vm_protect(pages.value(), page_size, safetyhook::VM_ACCESS_RX).has_value());
+    ASSERT_TRUE(safetyhook::vm_protect(pages.value() + page_size, page_size, safetyhook::VM_ACCESS_R).has_value());
+    safetyhook::vm_free(pages.value() + page_size * 2, page_size);
 
-    EXPECT_FALSE(safetyhook::vm_protect(*pages, page_size * 3, safetyhook::VM_ACCESS_RWX).has_value());
-    EXPECT_FALSE(safetyhook::vm_is_writable(*pages, 1));
-    EXPECT_TRUE(safetyhook::vm_is_executable(*pages));
-    EXPECT_FALSE(safetyhook::vm_is_writable(*pages + page_size, 1));
-    EXPECT_FALSE(safetyhook::vm_is_executable(*pages + page_size));
-    safetyhook::vm_free(*pages, page_size * 2);
+    EXPECT_FALSE(safetyhook::vm_protect(pages.value(), page_size * 3, safetyhook::VM_ACCESS_RWX).has_value());
+    EXPECT_FALSE(safetyhook::vm_is_writable(pages.value(), 1));
+    EXPECT_TRUE(safetyhook::vm_is_executable(pages.value()));
+    EXPECT_FALSE(safetyhook::vm_is_writable(pages.value() + page_size, 1));
+    EXPECT_FALSE(safetyhook::vm_is_executable(pages.value() + page_size));
+    safetyhook::vm_free(pages.value(), page_size * 2);
 }
 
 TEST(VmProtect, FailedProtectPutsEachMappingBack) {
@@ -1275,21 +1276,21 @@ TEST(VmProtect, FailedProtectPutsEachMappingBack) {
     auto page_size = safetyhook::system_info().page_size;
     auto pages = safetyhook::vm_allocate(nullptr, page_size * 3, safetyhook::VM_ACCESS_RWX);
     ASSERT_TRUE(pages.has_value());
-    ASSERT_TRUE(safetyhook::vm_protect(*pages, page_size, safetyhook::VM_ACCESS_RX).has_value());
-    ASSERT_TRUE(safetyhook::vm_protect(*pages + page_size, page_size, safetyhook::VM_ACCESS_R).has_value());
+    ASSERT_TRUE(safetyhook::vm_protect(pages.value(), page_size, safetyhook::VM_ACCESS_RX).has_value());
+    ASSERT_TRUE(safetyhook::vm_protect(pages.value() + page_size, page_size, safetyhook::VM_ACCESS_R).has_value());
 
     auto fd = open("/proc/self/exe", O_RDONLY);
     ASSERT_NE(fd, -1);
-    auto* file = mmap(*pages + page_size * 2, page_size, PROT_READ, MAP_SHARED | MAP_FIXED, fd, 0);
+    auto* file = mmap(pages.value() + page_size * 2, page_size, PROT_READ, MAP_SHARED | MAP_FIXED, fd, 0);
     close(fd);
     ASSERT_NE(file, MAP_FAILED);
 
-    EXPECT_FALSE(safetyhook::vm_protect(*pages, page_size * 3, safetyhook::VM_ACCESS_RWX).has_value());
-    EXPECT_FALSE(safetyhook::vm_is_writable(*pages, 1));
-    EXPECT_TRUE(safetyhook::vm_is_executable(*pages));
-    EXPECT_FALSE(safetyhook::vm_is_writable(*pages + page_size, 1));
-    EXPECT_FALSE(safetyhook::vm_is_executable(*pages + page_size));
-    safetyhook::vm_free(*pages, page_size * 3);
+    EXPECT_FALSE(safetyhook::vm_protect(pages.value(), page_size * 3, safetyhook::VM_ACCESS_RWX).has_value());
+    EXPECT_FALSE(safetyhook::vm_is_writable(pages.value(), 1));
+    EXPECT_TRUE(safetyhook::vm_is_executable(pages.value()));
+    EXPECT_FALSE(safetyhook::vm_is_writable(pages.value() + page_size, 1));
+    EXPECT_FALSE(safetyhook::vm_is_executable(pages.value() + page_size));
+    safetyhook::vm_free(pages.value(), page_size * 3);
 }
 #endif
 
@@ -2102,7 +2103,7 @@ TEST(InlineHook, CallFromTrampolineSurvivesUnhook) {
     auto allocator = safetyhook::Allocator::create();
     auto hook = SafetyHookInline::create(allocator, fn, Hook::fn);
     ASSERT_TRUE(hook.has_value());
-    hook_ptr = &*hook;
+    hook_ptr = &hook.value();
     auto trampoline = hook->trampoline().address();
 
     // Remove the hook while the callee runs, and hook `other` so its trampoline reuses the freed memory. The callee has
@@ -2227,7 +2228,7 @@ TEST(InlineHook, FunctionHookCanBeEnableAndDisabled) {
 
     ASSERT_TRUE(hook0_result.has_value());
 
-    hook = std::move(*hook0_result);
+    hook = std::move(hook0_result.value());
 
     EXPECT_EQ(fn(1), 2);
     EXPECT_EQ(fn(2), 4);

@@ -42,7 +42,7 @@ TEST(MidHook, MidHookToChangeARegister) {
 
     ASSERT_TRUE(hook_result.has_value());
 
-    hook = std::move(*hook_result);
+    hook = std::move(hook_result.value());
 
     EXPECT_EQ(add_42(1), 1337);
 
@@ -73,7 +73,7 @@ TEST(MidHook, MidHookToChangeAnXMMRegister) {
 
     ASSERT_TRUE(hook_result.has_value());
 
-    hook = std::move(*hook_result);
+    hook = std::move(hook_result.value());
 
     EXPECT_FLOAT_EQ(add_42(1.0f), 1337.0f);
 
@@ -123,7 +123,7 @@ TEST(MidHook, MidHookEnableAndDisable) {
 
     ASSERT_TRUE(hook_result.has_value());
 
-    hook = std::move(*hook_result);
+    hook = std::move(hook_result.value());
 
     EXPECT_EQ(add_42(0), 42);
     EXPECT_EQ(add_42(1), 43);
@@ -265,18 +265,18 @@ TEST(MidHook, StubIsFreedAfterTheHookIsRemoved) {
     ASSERT_TRUE(page.has_value());
     ASSERT_TRUE(unrelated.has_value());
     constexpr uint8_t code[]{0xB8, 42, 0, 0, 0, 0xC3}; // mov eax, 42; ret
-    std::copy(std::begin(code), std::end(code), *page);
-    auto fn = reinterpret_cast<int (*)()>(*page);
+    std::copy(std::begin(code), std::end(code), page.value());
+    auto fn = reinterpret_cast<int (*)()>(page.value());
     auto allocator = safetyhook::Allocator::create();
     auto hook_result = SafetyHookMid::create(allocator, fn, Hook::fn);
     ASSERT_TRUE(hook_result.has_value());
-    std::optional<SafetyHookMid> hook{std::move(*hook_result)};
+    std::optional<SafetyHookMid> hook{std::move(hook_result.value())};
     std::thread destroying{};
     std::optional<safetyhook::Allocation> other{};
 
     // The hook can't be removed while something else is being patched, so its destructor waits. The target still jumps
     // to the stub then, and memory that's allocated meanwhile can't be the stub's.
-    auto patched = safetyhook::trap_threads(*unrelated, 1, *unrelated + 0x800, 1, {}, [&] {
+    auto patched = safetyhook::trap_threads(unrelated.value(), 1, unrelated.value() + 0x800, 1, {}, [&] {
         destroying = std::thread{[&] { hook.reset(); }};
         std::this_thread::sleep_for(std::chrono::milliseconds{200});
         other = allocator->allocate(128).value();
@@ -288,7 +288,7 @@ TEST(MidHook, StubIsFreedAfterTheHookIsRemoved) {
 
     EXPECT_TRUE(patched.has_value());
     EXPECT_EQ(fn(), 42);
-    safetyhook::vm_free(*page, page_size);
-    safetyhook::vm_free(*unrelated, page_size);
+    safetyhook::vm_free(page.value(), page_size);
+    safetyhook::vm_free(unrelated.value(), page_size);
 }
 #endif
