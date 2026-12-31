@@ -35,7 +35,7 @@ FetchContent_Declare(
 FetchContent_MakeAvailable(safetyhook)
 ```
 
-If you want SafetyHook to fetch [Zydis](https://github.com/zyantific/zydis) you must enable the CMake option `-DSAFETYHOOK_FETCH_ZYDIS=ON`.
+SafetyHook fetches [Zydis](https://github.com/zyantific/zydis) by default. To use an installed Zydis instead, set the CMake option `-DSAFETYHOOK_FETCH_ZYDIS=OFF`.
 
 ## Usage
 
