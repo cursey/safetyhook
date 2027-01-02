@@ -1907,7 +1907,9 @@ TEST(InlineHook, FunctionWithUnrelocatableShortBranchIsNotHooked) {
         cg.L(label);
         cg.ret();
 
-        EXPECT_FALSE(SafetyHookInline::create(cg.getCode<void (*)()>(), Hook::fn).has_value());
+        auto hook_result = SafetyHookInline::create(cg.getCode<void (*)()>(), Hook::fn);
+        ASSERT_FALSE(hook_result.has_value());
+        EXPECT_EQ(hook_result.error().type, SafetyHookInline::Error::UNSUPPORTED_INSTRUCTION_IN_TRAMPOLINE);
 
         cg.reset();
     }
@@ -1919,7 +1921,9 @@ TEST(InlineHook, FunctionWithUnrelocatableShortBranchIsNotHooked) {
         cg.mov(eax, 0);
         cg.ret();
 
-        EXPECT_FALSE(SafetyHookInline::create(cg.getCode<void (*)()>(), Hook::fn).has_value());
+        auto hook_result = SafetyHookInline::create(cg.getCode<void (*)()>(), Hook::fn);
+        ASSERT_FALSE(hook_result.has_value());
+        EXPECT_EQ(hook_result.error().type, SafetyHookInline::Error::UNSUPPORTED_INSTRUCTION_IN_TRAMPOLINE);
 
         cg.reset();
     }
