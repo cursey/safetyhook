@@ -921,6 +921,81 @@ TEST(InlineHook, FunctionOnTheLockPageIsHookedAndUnhooked) {
     EXPECT_EQ(calls, 0);
 }
 
+TEST(TrapThreads, HandlerDoesNotFaultOnTheThreadIdPage) {
+    static std::atomic<int> faults{};
+    static std::atomic<bool> stop{};
+    static uint8_t* page{};
+    static uint8_t* page_end{};
+    faults = 0;
+    stop = false;
+
+    // The trap handler has to lock before it can resume a thread. `std::mutex` calls `GetCurrentThreadId`, so with that
+    // page protected, the handler would fault in there again until the stack overflows.
+    auto* kernel32 = GetModuleHandleW(L"kernel32.dll");
+    static auto* get_id = reinterpret_cast<void*>(GetProcAddress(kernel32, "GetCurrentThreadId"));
+    ASSERT_NE(get_id, nullptr);
+
+    const auto page_size = safetyhook::system_info().page_size;
+    page = safetyhook::align_down(static_cast<uint8_t*>(get_id), page_size);
+    page_end = page + page_size;
+    auto* virtual_protect = reinterpret_cast<uint8_t*>(&VirtualProtect);
+
+    // The same range that `trap_threads` keeps executable.
+    if (virtual_protect < page_end && page < virtual_protect + 0x20) {
+        GTEST_SKIP() << "The page stays executable, since VirtualProtect is on it.";
+    }
+
+    // Not `get_id` itself: a thread that faults in the trapped range waits instead of faulting again.
+    auto* from = page == get_id ? page_end - 1 : page;
+    auto to = safetyhook::Allocator::global()->allocate(2);
+    ASSERT_TRUE(to.has_value());
+
+    // The first call adds safetyhook's handler. The counter has to run before it, so it's added after.
+    ASSERT_TRUE(safetyhook::trap_threads(to->data(), 1, to->data() + 1, 1, {}, [] {}).has_value());
+
+    struct Counter {
+        static LONG CALLBACK fn(PEXCEPTION_POINTERS exp) {
+            // Not just `get_id` itself: the thread can be in the middle of it when the page is protected.
+            if (auto* address = exp->ExceptionRecord->ExceptionAddress; address >= page && address < page_end) {
+                ++faults;
+            }
+
+            return EXCEPTION_CONTINUE_SEARCH;
+        }
+    };
+
+    auto* counter = AddVectoredExceptionHandler(1, Counter::fn);
+    ASSERT_NE(counter, nullptr);
+
+    std::atomic<bool> started{};
+    std::thread calling{[&] {
+        started = true;
+
+        while (!stop) {
+            reinterpret_cast<DWORD(WINAPI*)()>(get_id)();
+        }
+    }};
+
+    while (!started) {
+        std::this_thread::yield();
+    }
+
+    // Nested faults overflow the stack long before this many. Nothing can be called while the page is protected, so the
+    // wait is limited by counting too.
+    constexpr auto enough_faults = 5000;
+    auto trapped = safetyhook::trap_threads(from, 1, to->data(), 1, {}, [] {
+        for (auto i = 0; i < 100'000'000 && faults < enough_faults; ++i) {
+            YieldProcessor();
+        }
+    });
+
+    stop = true;
+    calling.join();
+    RemoveVectoredExceptionHandler(counter);
+    EXPECT_TRUE(trapped.has_value());
+    EXPECT_GE(faults, enough_faults);
+}
+
 TEST(InlineHook, HookedVirtualQueryDoesNotDeadlockTheTrapHandler) {
     static SafetyHookInline* hook_ptr{};
     static thread_local bool faulting{};

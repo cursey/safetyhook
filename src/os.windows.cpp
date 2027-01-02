@@ -235,16 +235,28 @@ struct TrapInfo {
     std::vector<std::pair<uint8_t*, uint8_t*>> ip_map;
 };
 
+// The trap handler locks this while pages are protected. `std::mutex` calls kernel32's `GetCurrentThreadId` (through
+// msvcp140's `_Mtx_lock` with the DLL CRT), so with a protected page there, the handler would fault again before it has
+// the lock, over and over, until the stack overflows. An `SRWLOCK` only runs code in ntdll, which the exception went
+// through to get to the handler.
+class TrapMutex final {
+public:
+    void lock() { AcquireSRWLockExclusive(&m_lock); }
+    void unlock() { ReleaseSRWLockExclusive(&m_lock); }
+
+private:
+    SRWLOCK m_lock = SRWLOCK_INIT;
+};
+
 class TrapManager final {
 public:
     using Traps = std::map<uint8_t*, TrapInfo>;
     using Pages = std::set<uint8_t*>;
 
-    static std::mutex mutex;
+    static TrapMutex mutex;
     static std::unique_ptr<TrapManager> instance;
     static bool is_destructed;
-    // Set once `instance` is created, so `forget_traps` doesn't lock `mutex` before then (e.g. from a static destructor
-    // after `mutex` is destroyed, when no hook was ever enabled).
+    // Set once `instance` is created. Before then there are no traps, so `forget_traps` doesn't have to lock `mutex`.
     static std::atomic<bool> is_created;
     // How many `trap_threads` calls have pages protected right now, and how many have finished. A call that finishes
     // increments `patched` before it decrements `patching`.
@@ -454,7 +466,7 @@ private:
     }
 };
 
-std::mutex TrapManager::mutex;
+TrapMutex TrapManager::mutex;
 std::unique_ptr<TrapManager> TrapManager::instance;
 bool TrapManager::is_destructed = false;
 std::atomic<bool> TrapManager::is_created = false;
@@ -585,7 +597,7 @@ std::expected<void, OsError> trap_threads(uint8_t* from, size_t from_size, uint8
     }
 
     // Call this once the protections are restored. Nothing can be locked while pages are protected, since the lock's
-    // code can be on one of them (e.g. `_Mtx_lock` in msvcp140.dll), and this thread would fault on it forever. The
+    // code can be on one of them (ntdll's `RtlAcquireSRWLockExclusive`), and this thread would fault on it forever. The
     // older traps still describe the code until the patch is done, and a thread the new trap moved couldn't be moved
     // back if the patch fails, so the new trap only replaces them here, once the patch has succeeded.
     auto stop_patching = [&](bool succeeded) {
@@ -627,7 +639,7 @@ std::expected<void, OsError> trap_threads(uint8_t* from, size_t from_size, uint8
 }
 
 void forget_traps(uint8_t* address, size_t size) {
-    // Without a `TrapManager` there are no traps. Once it's destroyed, its mutex can be destroyed too.
+    // Without a `TrapManager` there are no traps.
     if (!TrapManager::is_created || TrapManager::is_destructed) {
         return;
     }
