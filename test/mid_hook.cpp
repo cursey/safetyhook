@@ -6,6 +6,9 @@
 
 #include <gtest/gtest.h>
 #include <safetyhook.hpp>
+#include <xbyak/xbyak.h>
+
+#include "other_patch.hpp"
 
 TEST(MidHook, MidHookToChangeARegister) {
     struct Target {
@@ -212,6 +215,36 @@ TEST(MidHook, MidHookAboveInlineHookOnSameTargetSurvivesLowerRemoval) {
 
     mid_hook.reset();
     EXPECT_EQ(get(5), 5);
+}
+
+TEST(MidHook, MidHookIsRemovedUnderAnotherPatch) {
+    static int calls{};
+    calls = 0;
+
+    struct Hook {
+        static void fn(SafetyHookContext&) { ++calls; }
+    };
+
+    Xbyak::CodeGenerator cg{};
+    cg.mov(Xbyak::util::eax, 1);
+    cg.ret();
+    cg.nop(10, false);
+
+    auto fn = cg.getCode<int (*)()>();
+    auto hook = safetyhook::create_mid(fn, Hook::fn);
+    ASSERT_EQ(*cg.getCode(), 0xE9);
+    OtherPatch patch{const_cast<uint8_t*>(cg.getCode())};
+    EXPECT_EQ(fn(), 1001);
+    EXPECT_EQ(calls, 1);
+
+    // The other patch stays and doesn't lead to the freed stub.
+    hook.reset();
+    EXPECT_EQ(fn(), 1001);
+    EXPECT_EQ(calls, 1);
+
+    patch.remove();
+    EXPECT_EQ(fn(), 1);
+    EXPECT_EQ(calls, 1);
 }
 
 TEST(MidHook, MidHookReenabledAfterInlineHookBelowRemoved) {
