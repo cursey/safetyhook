@@ -5,6 +5,10 @@
 #include <safetyhook.hpp>
 #include <xbyak/xbyak.h>
 
+#if SAFETYHOOK_OS_WINDOWS
+#include <windows.h>
+#endif
+
 #if SAFETYHOOK_ARCH_X86_64
 
 using namespace std::literals;
@@ -54,6 +58,52 @@ TEST(InlineHookX64, FunctionWithRIPRelativeOperandIsHooked) {
 
     EXPECT_EQ(fn(), "Hello"sv);
 }
+
+#if SAFETYHOOK_OS_WINDOWS
+TEST(InlineHookX64, RefusedMemoryIsReported) {
+    static SafetyHookInline* hook_ptr{};
+    static thread_local bool refuse{};
+    SafetyHookInline hook;
+    hook_ptr = &hook;
+    refuse = false;
+
+    struct Hook {
+        static LPVOID WINAPI alloc(LPVOID address, SIZE_T size, DWORD type, DWORD protect) {
+            if (refuse) {
+                SetLastError(ERROR_ACCESS_DENIED);
+                return nullptr;
+            }
+
+            return hook_ptr->stdcall<LPVOID>(address, size, type, protect);
+        }
+
+        static void fn() {}
+    };
+
+    auto hook_result =
+        SafetyHookInline::create(reinterpret_cast<void*>(&VirtualAlloc), Hook::alloc, SafetyHookInline::StartDisabled);
+    ASSERT_TRUE(hook_result.has_value());
+    hook = std::move(hook_result.value());
+    ASSERT_TRUE(hook.enable().has_value());
+
+    // The `lea` can't be copied far away, but the hook fails because no memory can be allocated at all.
+    Xbyak::CodeGenerator cg{};
+    Xbyak::Label label{};
+    cg.lea(rax, ptr[rip + label]);
+    cg.ret();
+    cg.nop(10, false);
+    cg.L(label);
+
+    auto allocator = safetyhook::Allocator::create();
+    refuse = true;
+    auto refused = SafetyHookInline::create(allocator, cg.getCode<void (*)()>(), Hook::fn);
+    refuse = false;
+
+    ASSERT_FALSE(refused.has_value());
+    ASSERT_EQ(refused.error().type, SafetyHookInline::Error::BAD_ALLOCATION);
+    EXPECT_EQ(refused.error().allocator_error, safetyhook::Allocator::Error::BAD_VIRTUAL_ALLOC);
+}
+#endif
 
 TEST(InlineHookX64, FunctionWithNoNearbyMemoryIsHooked) {
     Xbyak::CodeGenerator cg{5'000'000'000}; // 5 GB
@@ -119,7 +169,9 @@ TEST(InlineHookX64, FunctionCallingNextInstructionIsNotHooked) {
     cg.ret();
     cg.nop(10, false);
 
-    EXPECT_FALSE(SafetyHookInline::create(cg.getCode<void (*)()>(), Hook::fn).has_value());
+    auto hook_result = SafetyHookInline::create(cg.getCode<void (*)()>(), Hook::fn);
+    ASSERT_FALSE(hook_result.has_value());
+    EXPECT_EQ(hook_result.error().type, SafetyHookInline::Error::UNSUPPORTED_INSTRUCTION_IN_TRAMPOLINE);
 }
 
 TEST(InlineHookX64, FunctionWithRipRelativeCallIsHooked) {

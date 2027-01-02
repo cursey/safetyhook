@@ -257,7 +257,18 @@ std::expected<void, InlineHook::Error> InlineHook::setup(
 
     if (auto e9_result = e9_hook(allocator); !e9_result.has_value()) {
 #if SAFETYHOOK_ARCH_X86_64
+        // `ff_hook` only helps when there's no memory near the target. It copies at least the same instructions and
+        // refuses every IP-relative one, so after any other error it fails too, and its error would hide the real one.
+        if (e9_result.error().type != Error::BAD_ALLOCATION) {
+            return e9_result;
+        }
+
         if (auto ff_result = ff_hook(allocator); !ff_result.has_value()) {
+            // If the OS refused the memory itself, an IP-relative instruction isn't what's wrong.
+            if (e9_result.error().allocator_error == Allocator::Error::BAD_VIRTUAL_ALLOC) {
+                return e9_result;
+            }
+
             return ff_result;
         }
 #elif SAFETYHOOK_ARCH_X86_32
