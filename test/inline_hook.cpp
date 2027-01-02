@@ -2,14 +2,18 @@
 #include <atomic>
 #include <chrono>
 #include <cstdlib>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <string_view>
 #include <thread>
+#include <vector>
 
 #include <gtest/gtest.h>
 #include <safetyhook.hpp>
 #include <xbyak/xbyak.h>
+
+#include "other_patch.hpp"
 
 #if SAFETYHOOK_OS_WINDOWS
 #include <windows.h>
@@ -270,6 +274,230 @@ TEST(InlineHook, StackedHooksWithFreedTrampolinesAreDisabled) {
     EXPECT_FALSE(hook->enabled());
     EXPECT_EQ(fn(), 1);
 }
+
+TEST(InlineHook, HookIsRemovedUnderAnotherPatch) {
+    static SafetyHookInline* hook_ptr{};
+
+    struct Hook {
+        static int fn() { return hook_ptr->call<int>() + 10; }
+    };
+
+    Xbyak::CodeGenerator cg{};
+    cg.mov(eax, 1);
+    cg.ret();
+    cg.nop(10, false);
+
+    auto fn = cg.getCode<int (*)()>();
+    auto hook = safetyhook::create_inline(fn, Hook::fn);
+    hook_ptr = &hook;
+    EXPECT_EQ(fn(), 11);
+
+    ASSERT_EQ(*cg.getCode(), 0xE9);
+    OtherPatch patch{const_cast<uint8_t*>(cg.getCode())};
+    EXPECT_EQ(fn(), 1011);
+
+    // The other patch stays and leads past the hook to the original.
+    hook.reset();
+    EXPECT_EQ(fn(), 1001);
+
+    // It puts the removed hook's jmp back, which still leads to the original.
+    patch.remove();
+    EXPECT_EQ(fn(), 1);
+
+    hook = safetyhook::create_inline(fn, Hook::fn);
+    EXPECT_EQ(fn(), 11);
+
+    hook.reset();
+    EXPECT_EQ(fn(), 1);
+}
+
+TEST(InlineHook, StackedHooksAreRemovedUnderAnotherPatch) {
+    static SafetyHookInline* hook_ptr{};
+    static SafetyHookInline* stacked_ptr{};
+
+    struct Hook {
+        static int fn() { return hook_ptr->call<int>() + 10; }
+        static int stacked() { return stacked_ptr->call<int>() + 100; }
+    };
+
+    for (const auto lower_first : {true, false}) {
+        SCOPED_TRACE(lower_first ? "Lower hook first" : "Upper hook first");
+
+        Xbyak::CodeGenerator cg{};
+        cg.mov(eax, 1);
+        cg.ret();
+        cg.nop(10, false);
+
+        auto fn = cg.getCode<int (*)()>();
+        auto hook = safetyhook::create_inline(fn, Hook::fn);
+        hook_ptr = &hook;
+        auto stacked = safetyhook::create_inline(fn, Hook::stacked);
+        stacked_ptr = &stacked;
+        ASSERT_EQ(*cg.getCode(), 0xE9);
+        OtherPatch patch{const_cast<uint8_t*>(cg.getCode())};
+        EXPECT_EQ(fn(), 1111);
+
+        (lower_first ? hook : stacked).reset();
+        EXPECT_EQ(fn(), lower_first ? 1101 : 1011);
+
+        (lower_first ? stacked : hook).reset();
+        EXPECT_EQ(fn(), 1001);
+
+        patch.remove();
+        EXPECT_EQ(fn(), 1);
+    }
+}
+
+TEST(InlineHook, HookIsDisabledAndEnabledUnderAnotherPatch) {
+    static SafetyHookInline* hook_ptr{};
+
+    struct Hook {
+        static int fn() { return hook_ptr->call<int>() + 10; }
+    };
+
+    Xbyak::CodeGenerator cg{};
+    cg.mov(eax, 1);
+    cg.ret();
+    cg.nop(10, false);
+
+    auto fn = cg.getCode<int (*)()>();
+    const std::vector<uint8_t> original_bytes(cg.getCode(), cg.getCode() + cg.getSize());
+    auto hook = safetyhook::create_inline(fn, Hook::fn);
+    hook_ptr = &hook;
+    ASSERT_EQ(*cg.getCode(), 0xE9);
+    OtherPatch patch{const_cast<uint8_t*>(cg.getCode())};
+    EXPECT_EQ(fn(), 1011);
+
+    ASSERT_TRUE(hook.disable().has_value());
+    EXPECT_FALSE(hook.enabled());
+    EXPECT_EQ(fn(), 1001);
+
+    ASSERT_TRUE(hook.enable().has_value());
+    EXPECT_TRUE(hook.enabled());
+    EXPECT_EQ(fn(), 1011);
+
+    // Once the other patch is gone, the hook is on top again, so removing it restores the target.
+    ASSERT_TRUE(hook.disable().has_value());
+    patch.remove();
+    EXPECT_EQ(fn(), 1);
+
+    ASSERT_TRUE(hook.enable().has_value());
+    EXPECT_EQ(fn(), 11);
+
+    hook.reset();
+    EXPECT_EQ(fn(), 1);
+    EXPECT_TRUE(std::equal(original_bytes.begin(), original_bytes.end(), cg.getCode()));
+}
+
+TEST(InlineHook, HooksWithFreedTrampolinesAreRemovedUnderAnotherPatch) {
+    struct Hook {
+        static int fn() { return 2; }
+        static int stacked() { return 3; }
+    };
+
+    for (const auto enabled : {true, false}) {
+        SCOPED_TRACE(enabled ? "Enabled" : "Disabled");
+
+        Xbyak::CodeGenerator cg{};
+        cg.mov(eax, 1);
+        cg.ret();
+        cg.nop(10, false);
+
+        auto fn = cg.getCode<int (*)()>();
+        auto allocator = safetyhook::Allocator::create();
+        auto hook = SafetyHookInline::create(allocator, fn, Hook::fn);
+        ASSERT_TRUE(hook.has_value());
+        auto stacked = SafetyHookInline::create(allocator, fn, Hook::stacked);
+        ASSERT_TRUE(stacked.has_value());
+        ASSERT_EQ(*cg.getCode(), 0xE9);
+        OtherPatch patch{const_cast<uint8_t*>(cg.getCode())};
+        EXPECT_EQ(fn(), 1003);
+
+        if (!enabled) {
+            ASSERT_TRUE(stacked->disable().has_value());
+            EXPECT_EQ(fn(), 1002);
+        }
+
+        auto page_size = safetyhook::system_info().page_size;
+        auto* page = safetyhook::align_down(hook->trampoline().data(), page_size);
+#if SAFETYHOOK_OS_WINDOWS
+        ASSERT_NE(VirtualFree(page, page_size, MEM_DECOMMIT), FALSE);
+#elif SAFETYHOOK_OS_LINUX
+        ASSERT_EQ(munmap(page, page_size), 0);
+#endif
+
+        // The other patch leads to freed memory, so the target is restored, and nothing is kept.
+        std::weak_ptr<safetyhook::Allocator> kept{allocator};
+        allocator.reset();
+        stacked->reset();
+        hook->reset();
+        EXPECT_EQ(fn(), 1);
+        EXPECT_TRUE(kept.expired());
+    }
+}
+
+TEST(InlineHook, PartlyRestoredTargetIsRestored) {
+    struct Hook {
+        static int fn() { return 2; }
+    };
+
+    for (const auto remove : {true, false}) {
+        SCOPED_TRACE(remove ? "Removed" : "Disabled");
+
+        Xbyak::CodeGenerator cg{};
+        cg.nop(4);
+        cg.mov(eax, 1);
+        cg.ret();
+        cg.nop(10, false);
+
+        auto fn = cg.getCode<int (*)()>();
+        auto* target = const_cast<uint8_t*>(cg.getCode());
+        const std::vector<uint8_t> original_bytes(target, target + cg.getSize());
+        auto hook = safetyhook::create_inline(fn, Hook::fn);
+        ASSERT_EQ(fn(), 2);
+
+        // Another library that had patched the target before this hook was enabled only puts back the 5 bytes under its
+        // jmp. The hook copied 9 bytes, and filled the rest with NOPs.
+        std::copy_n(original_bytes.begin(), 5, target);
+
+        if (remove) {
+            hook.reset();
+        } else {
+            ASSERT_TRUE(hook.disable().has_value());
+        }
+
+        EXPECT_TRUE(std::equal(original_bytes.begin(), original_bytes.end(), target));
+        EXPECT_EQ(fn(), 1);
+    }
+}
+
+#if SAFETYHOOK_OS_WINDOWS
+TEST(InlineHook, GuardPageIsKeptWhenHookIsDisabled) {
+    struct Hook {
+        static int fn() { return 2; }
+    };
+
+    const auto page_size = safetyhook::system_info().page_size;
+    auto page = safetyhook::vm_allocate(nullptr, page_size, safetyhook::VM_ACCESS_RWX);
+    ASSERT_TRUE(page.has_value());
+    constexpr uint8_t code[]{0xB8, 1, 0, 0, 0, 0xC3}; // mov eax, 1; ret
+    std::copy(std::begin(code), std::end(code), page.value());
+    auto hook = safetyhook::create_inline(page.value(), Hook::fn);
+    ASSERT_TRUE(hook.enabled());
+
+    // Another tool guards the page to see the next access to it. Disabling the hook isn't one.
+    DWORD protect{};
+    ASSERT_NE(VirtualProtect(page.value(), 1, PAGE_EXECUTE_READ | PAGE_GUARD, &protect), FALSE);
+    EXPECT_TRUE(hook.disable().has_value());
+
+    MEMORY_BASIC_INFORMATION mbi{};
+    ASSERT_NE(VirtualQuery(page.value(), &mbi, sizeof(mbi)), 0u);
+    EXPECT_EQ(mbi.Protect, static_cast<DWORD>(PAGE_EXECUTE_READ | PAGE_GUARD));
+
+    hook.reset();
+    safetyhook::vm_free(page.value(), page_size);
+}
+#endif
 
 TEST(InlineHook, FunctionWithMultipleArgsHooked) {
     struct Target {

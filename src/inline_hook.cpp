@@ -574,7 +574,7 @@ std::expected<void, InlineHook::Error> InlineHook::enable() {
             return result;
         }
 
-        if (has_hooks_above()) {
+        if (has_hooks_above() || is_patched_over()) {
             m_bypassed = false;
             m_enabled = true;
             return {};
@@ -630,7 +630,7 @@ std::expected<void, InlineHook::Error> InlineHook::disable() {
     }
 
     // If the trampoline was freed by other code, the target is restored at least.
-    if (has_hooks_above() && redirect_entry(m_trampoline.data()).has_value()) {
+    if ((has_hooks_above() || is_patched_over()) && redirect_entry(m_trampoline.data()).has_value()) {
         m_enabled = false;
         m_bypassed = true;
 
@@ -683,6 +683,22 @@ bool InlineHook::has_hooks_above() const {
     return by_entry.count(entry()) != 0;
 }
 
+// Whether the target starts with neither this hook's jmp nor the original code. Then something that isn't stacked on
+// this hook patched it later: another hooking library, a copy of safetyhook in another module, or a hook that was
+// created before this one was enabled. Its trampoline can lead to this hook's entry, and restoring the target would
+// drop its patch. Only the bytes under the jmp are compared, since other code may not put back more than that.
+bool InlineHook::is_patched_over() const {
+    if ((!m_enabled && !m_bypassed) || m_type != Type::E9 || !vm_is_readable(m_target, sizeof(JmpE9))) {
+        return false;
+    }
+
+    const auto jmp = make_jmp_e9(m_target, entry());
+    const auto* jmp_bytes = reinterpret_cast<const uint8_t*>(&jmp);
+
+    return !std::equal(jmp_bytes, jmp_bytes + sizeof(jmp), m_target) &&
+           !std::equal(m_original_bytes.begin(), m_original_bytes.begin() + sizeof(jmp), m_target);
+}
+
 std::expected<void, InlineHook::Error> InlineHook::redirect_entry(uint8_t* destination) {
     auto write = [src = entry(), destination] {
 #if SAFETYHOOK_ARCH_X86_64
@@ -719,6 +735,27 @@ void InlineHook::destroy() {
 
         if (auto stack = by_entry.find(entry()); stack != by_entry.end()) {
             stack->second.removed = std::move(*this);
+            return;
+        }
+    }
+
+    // If the trampoline was freed by other code, or its entry can't be redirected, there's nothing to keep, and the
+    // target is restored at least.
+    if (is_patched_over() && vm_is_readable(m_trampoline.data(), m_trampoline_size)) {
+        [[maybe_unused]] auto disable_result = disable();
+
+        // Nothing tells when the patch on top is gone, so it counts as a hook that's never removed, which keeps the
+        // trampoline.
+        if (m_bypassed) {
+            auto* kept_entry = entry();
+            std::map<uint8_t*, Stack> stack{};
+            stack.try_emplace(kept_entry);
+
+            std::scoped_lock stacks_lock{mutex};
+            by_entry.merge(stack);
+            auto& kept = by_entry.find(kept_entry)->second;
+            ++kept.hooks;
+            kept.removed = std::move(*this);
             return;
         }
     }

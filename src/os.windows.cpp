@@ -172,8 +172,33 @@ std::expected<VmBasicInfo, OsError> vm_query(uint8_t* address) {
     return info;
 }
 
+// `IsBadReadPtr` reads the memory, which would use up another tool's `PAGE_GUARD`, so the pages are only queried. A
+// guard page doesn't count as readable.
 bool vm_is_readable(uint8_t* address, size_t size) {
-    return IsBadReadPtr(address, size) == FALSE;
+    if (size == 0) {
+        return true;
+    }
+
+    if (!is_valid_range(address, size)) {
+        return false;
+    }
+
+    constexpr DWORD readable = PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READ |
+                               PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
+    const auto* end = address + size;
+
+    while (address < end) {
+        MEMORY_BASIC_INFORMATION mbi{};
+
+        if (VirtualQuery(address, &mbi, sizeof(mbi)) == 0 || mbi.State != MEM_COMMIT || (mbi.Protect & readable) == 0 ||
+            (mbi.Protect & PAGE_GUARD) != 0) {
+            return false;
+        }
+
+        address = static_cast<uint8_t*>(mbi.BaseAddress) + mbi.RegionSize;
+    }
+
+    return true;
 }
 
 bool vm_is_writable(uint8_t* address, size_t size) {

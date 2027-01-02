@@ -173,6 +173,9 @@ public:
     /// @brief Reset the hook.
     /// @details This will restore the original function and remove the hook.
     /// @note This is called automatically in the destructor.
+    /// @note If other code patched the function after this hook did, that patch is kept and leads past the hook. The
+    /// function isn't restored then, even once that patch is gone, and the trampoline is never freed. This doesn't work
+    /// for a hook without free memory near the function, which needs a longer jmp.
     void reset();
 
     /// @brief Get a pointer to the target.
@@ -338,6 +341,8 @@ public:
     }
 
     /// @brief Enable the hook.
+    /// @note If other code patched the function while this hook was enabled, that patch is kept. The hook only runs if
+    /// that patch leads to it. Like in `reset`, this doesn't work for a hook that needs a longer jmp.
     [[nodiscard]] std::expected<void, Error> enable();
 
     /// @brief Disable the hook.
@@ -381,6 +386,7 @@ private:
     std::expected<void, Error> unhook(const std::vector<std::pair<uint8_t*, uint8_t*>>& ip_map);
     [[nodiscard]] uint8_t* entry() const;
     [[nodiscard]] bool has_hooks_above() const;
+    [[nodiscard]] bool is_patched_over() const;
     std::expected<void, Error> redirect_entry(uint8_t* destination);
     void destroy();
 };
